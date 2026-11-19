@@ -73,12 +73,42 @@ func newPool(t testing.TB, src bufpool.Source, frames int, pol bufpool.Policy, m
 
 func newTree(t testing.TB, frames int) (*Tree, *bufpool.MemSource) {
 	t.Helper()
+	return newTreeIn(t, Options{}, frames)
+}
+
+func newTreeIn(t testing.TB, o Options, frames int) (*Tree, *bufpool.MemSource) {
+	t.Helper()
 	src := bufpool.NewMemSource()
-	tr, _, err := Create(newPool(t, src, frames, bufpool.LRU, bufpool.WriteBack))
+	tr, _, err := CreateWith(newPool(t, src, frames, bufpool.LRU, bufpool.WriteBack), o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return tr, src
+}
+
+var modes = []Concurrency{Coarse, Crabbing}
+
+func eachMode(t *testing.T, run func(t *testing.T, o Options)) {
+	t.Helper()
+	for _, c := range modes {
+		t.Run(c.String(), func(t *testing.T) { run(t, Options{Concurrency: c}) })
+	}
+}
+
+func sized(o Options, n int) int {
+	if o.Concurrency == Crabbing {
+		return n / 4
+	}
+	return n
+}
+
+func crabFrames(writers, readers, height int) int { return writers*MinFrames(height) + 2*readers }
+
+func modeFor(o Options, m bufpool.Mode) bufpool.Mode {
+	if o.Concurrency == Crabbing {
+		return bufpool.WriteBack
+	}
+	return m
 }
 
 func k8(i int) []byte {

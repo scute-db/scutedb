@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/scute-db/scutedb/internal/bufpool"
 	"github.com/scute-db/scutedb/internal/core"
 	"github.com/scute-db/scutedb/internal/nodepage"
 )
@@ -32,6 +33,7 @@ type leafLink struct {
 
 type walker struct {
 	t      *Tree
+	held   *bufpool.Frame
 	seen   map[core.PageID]bool
 	leaves []leafLink
 	shape  Shape
@@ -43,13 +45,23 @@ func (t *Tree) Validate() error {
 }
 
 func (t *Tree) Shape() (Shape, error) {
+	if t.crabbing() {
+		v, err := t.read(nil, t.root)
+		if err != nil {
+			return Shape{}, err
+		}
+		s, err := t.measureHolding(v.f)
+		return s, t.release(v, err)
+	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.measure()
 }
 
-func (t *Tree) measure() (Shape, error) {
-	w := &walker{t: t, seen: map[core.PageID]bool{}}
+func (t *Tree) measure() (Shape, error) { return t.measureHolding(nil) }
+
+func (t *Tree) measureHolding(root *bufpool.Frame) (Shape, error) {
+	w := &walker{t: t, held: root, seen: map[core.PageID]bool{}}
 	level, err := w.walk(t.root, -1, nil, nil)
 	if err != nil {
 		return Shape{}, err
@@ -68,17 +80,29 @@ func (t *Tree) measure() (Shape, error) {
 	return w.shape, nil
 }
 
+func (w *walker) open(id core.PageID) (view, error) {
+	if w.held != nil && w.held.ID() == id {
+		return view{f: w.held}, nil
+	}
+	f, err := w.t.pool.Fetch(id)
+	if err != nil {
+		return view{}, err
+	}
+	w.t.pool.RLatch(f)
+	w.t.note(traceRead, f)
+	return view{f: f, own: true}, nil
+}
+
 func (w *walker) walk(id core.PageID, want int, low, high []byte) (int, error) {
 	if w.seen[id] {
 		return 0, fmt.Errorf("%w: page %d is reached twice", ErrCorrupt, id)
 	}
 	w.seen[id] = true
-	f, err := w.t.pool.Fetch(id)
+	v, err := w.open(id)
 	if err != nil {
 		return 0, err
 	}
-	w.t.pool.RLatch(f)
-	v := view{f: f, own: true}
+	f := v.f
 	n, err := nodepage.Load(f.Page())
 	if err == nil {
 		err = n.Validate()

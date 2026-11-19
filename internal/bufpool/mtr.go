@@ -76,6 +76,16 @@ func (m *MTR) Latched(id core.PageID) bool {
 
 func (m *MTR) Held() int { return len(m.holds) }
 
+func (m *MTR) Latches() int {
+	n := 0
+	for _, h := range m.holds {
+		if h.mode != pinOnly {
+			n++
+		}
+	}
+	return n
+}
+
 func (m *MTR) TakeLock(l sync.Locker) error {
 	if err := m.usable(); err != nil {
 		return err
@@ -230,6 +240,18 @@ func (m *MTR) Release(f *Frame) error {
 	return m.pool.Unpin(f, false)
 }
 
+func (m *MTR) Unlatch(f *Frame) error {
+	h, err := m.held(f)
+	if err != nil {
+		return err
+	}
+	if h.changed() {
+		return fmt.Errorf("%w: page %d cannot be unlatched before Commit", ErrModified, f.ID())
+	}
+	m.unlatch(h)
+	return nil
+}
+
 func (m *MTR) unlatch(h *hold) {
 	switch h.mode {
 	case exclusive:
@@ -238,6 +260,7 @@ func (m *MTR) unlatch(h *hold) {
 		m.pool.RUnlatch(h.f)
 	}
 	h.mode = pinOnly
+	h.before = nil
 }
 
 func (m *MTR) Modified() []core.PageID {

@@ -23,51 +23,53 @@ func TestMinFramesCoversTheDeepestSplit(t *testing.T) {
 func bigKey(i int) []byte { return bytes.Repeat([]byte{byte(i >> 8), byte(i)}, nodepage.MaxKeySize/2) }
 
 func TestAPoolTooSmallForASplitRefusesThePutAndLeavesTheTreeUnchanged(t *testing.T) {
-	probe, _ := newTree(t, 64)
-	k := 0
-	for ; ; k++ {
-		before := mustValidate(t, probe).Height
-		mustPut(t, probe, bigKey(k), ridOf(k))
-		if before == 3 && mustValidate(t, probe).Height == 4 {
-			break
+	eachMode(t, func(t *testing.T, o Options) {
+		probe, _ := newTreeIn(t, o, 64)
+		k := 0
+		for ; ; k++ {
+			before := mustValidate(t, probe).Height
+			mustPut(t, probe, bigKey(k), ridOf(k))
+			if before == 3 && mustValidate(t, probe).Height == 4 {
+				break
+			}
 		}
-	}
-	src := bufpool.NewMemSource()
-	tr, root, err := Create(newPool(t, src, 64, bufpool.LRU, bufpool.WriteBack))
-	if err != nil {
-		t.Fatal(err)
-	}
-	model := map[string]core.RowID{}
-	for i := 0; i < k; i++ {
-		mustPut(t, tr, bigKey(i), ridOf(i))
-		model[string(bigKey(i))] = ridOf(i)
-	}
-	if err := tr.Pool().FlushAll(); err != nil {
-		t.Fatal(err)
-	}
-	pages := src.Len()
-	small, err := Open(newPool(t, src, MinFrames(3)-1, bufpool.LRU, bufpool.WriteBack), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := small.Put(bigKey(k), ridOf(k)); !errors.Is(err, bufpool.ErrNoFreeFrame) {
-		t.Fatalf("a root split from height 3 through %d frames gave %v, want ErrNoFreeFrame", MinFrames(3)-1, err)
-	}
-	noPins(t, small, "the refused Put")
-	if s := mustValidate(t, small); s.Height != 3 || src.Len() != pages {
-		t.Fatalf("the refused split changed the tree: height %d, %d new pages", s.Height, src.Len()-pages)
-	}
-	checkModel(t, small, model)
-	enough, err := Open(newPool(t, src, MinFrames(3), bufpool.LRU, bufpool.WriteBack), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mustPut(t, enough, bigKey(k), ridOf(k))
-	model[string(bigKey(k))] = ridOf(k)
-	if s := mustValidate(t, enough); s.Height != 4 {
-		t.Fatalf("with MinFrames(3) frames the root split gave height %d, want 4", s.Height)
-	}
-	checkModel(t, enough, model)
+		src := bufpool.NewMemSource()
+		tr, root, err := CreateWith(newPool(t, src, 64, bufpool.LRU, bufpool.WriteBack), o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		model := map[string]core.RowID{}
+		for i := 0; i < k; i++ {
+			mustPut(t, tr, bigKey(i), ridOf(i))
+			model[string(bigKey(i))] = ridOf(i)
+		}
+		if err := tr.Pool().FlushAll(); err != nil {
+			t.Fatal(err)
+		}
+		pages := src.Len()
+		small, err := OpenWith(newPool(t, src, MinFrames(3)-1, bufpool.LRU, bufpool.WriteBack), root, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := small.Put(bigKey(k), ridOf(k)); !errors.Is(err, bufpool.ErrNoFreeFrame) {
+			t.Fatalf("a root split from height 3 through %d frames gave %v, want ErrNoFreeFrame", MinFrames(3)-1, err)
+		}
+		noPins(t, small, "the refused Put")
+		if s := mustValidate(t, small); s.Height != 3 || src.Len() != pages {
+			t.Fatalf("the refused split changed the tree: height %d, %d new pages", s.Height, src.Len()-pages)
+		}
+		checkModel(t, small, model)
+		enough, err := OpenWith(newPool(t, src, MinFrames(3), bufpool.LRU, bufpool.WriteBack), root, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustPut(t, enough, bigKey(k), ridOf(k))
+		model[string(bigKey(k))] = ridOf(k)
+		if s := mustValidate(t, enough); s.Height != 4 {
+			t.Fatalf("with MinFrames(3) frames the root split gave height %d, want 4", s.Height)
+		}
+		checkModel(t, enough, model)
+	})
 }
 
 func TestTwoPutsInOneMTRCommitTogetherOrAbortTogether(t *testing.T) {
@@ -114,26 +116,28 @@ func TestTwoPutsInOneMTRCommitTogetherOrAbortTogether(t *testing.T) {
 }
 
 func TestTreeMutatorsRefuseAMissingOrForeignMTR(t *testing.T) {
-	tr, _ := newTree(t, 4)
-	other := newPool(t, bufpool.NewMemSource(), 2, bufpool.LRU, bufpool.WriteBack)
-	for _, c := range []struct {
-		m    *bufpool.MTR
-		want error
-	}{{nil, ErrNoMTR}, {other.Begin(), ErrOtherPool}} {
-		if err := tr.PutMTR(c.m, []byte("k"), ridOf(1)); !errors.Is(err, c.want) {
-			t.Errorf("PutMTR gave %v, want %v", err, c.want)
+	eachMode(t, func(t *testing.T, o Options) {
+		tr, _ := newTreeIn(t, o, 4)
+		other := newPool(t, bufpool.NewMemSource(), 2, bufpool.LRU, bufpool.WriteBack)
+		for _, c := range []struct {
+			m    *bufpool.MTR
+			want error
+		}{{nil, ErrNoMTR}, {other.Begin(), ErrOtherPool}} {
+			if err := tr.PutMTR(c.m, []byte("k"), ridOf(1)); !errors.Is(err, c.want) {
+				t.Errorf("PutMTR gave %v, want %v", err, c.want)
+			}
+			if _, err := tr.DeleteMTR(c.m, []byte("k")); !errors.Is(err, c.want) {
+				t.Errorf("DeleteMTR gave %v, want %v", err, c.want)
+			}
 		}
-		if _, err := tr.DeleteMTR(c.m, []byte("k")); !errors.Is(err, c.want) {
-			t.Errorf("DeleteMTR gave %v, want %v", err, c.want)
+		if _, _, err := CreateMTR(nil); !errors.Is(err, ErrNoMTR) {
+			t.Errorf("CreateMTR(nil) gave %v", err)
 		}
-	}
-	if _, _, err := CreateMTR(nil); !errors.Is(err, ErrNoMTR) {
-		t.Errorf("CreateMTR(nil) gave %v", err)
-	}
-	if err := tr.PutMTR(tr.Pool().Begin(), nil, ridOf(1)); !errors.Is(err, nodepage.ErrEmptyKey) {
-		t.Errorf("PutMTR of an empty key gave %v", err)
-	}
-	noPins(t, tr, "refused calls")
+		if err := tr.PutMTR(tr.Pool().Begin(), nil, ridOf(1)); !errors.Is(err, nodepage.ErrEmptyKey) {
+			t.Errorf("PutMTR of an empty key gave %v", err)
+		}
+		noPins(t, tr, "refused calls")
+	})
 }
 
 func TestCreateMTRGivesItsPageBackOnAbort(t *testing.T) {
@@ -168,33 +172,40 @@ func TestCreateMTRGivesItsPageBackOnAbort(t *testing.T) {
 }
 
 func TestDeleteMTRLetsGoOfTheLeafAtOnceWhenTheKeyIsMissing(t *testing.T) {
-	tr, _ := newTree(t, 4)
-	for i := 0; i < 300; i++ {
-		mustPut(t, tr, k8(i), ridOf(i))
-	}
-	m := tr.Pool().Begin()
-	if ok, err := tr.DeleteMTR(m, k8(1000)); ok || err != nil {
-		t.Fatalf("DeleteMTR of a missing key = %v %v", ok, err)
-	}
-	if m.Held() != 0 {
-		t.Fatalf("a delete that changed nothing still holds %d pages", m.Held())
-	}
-	if ok, err := tr.DeleteMTR(m, k8(299)); !ok || err != nil {
-		t.Fatalf("DeleteMTR = %v %v", ok, err)
-	}
-	if ok, err := tr.DeleteMTR(m, k8(299)); ok || err != nil {
-		t.Fatalf("a second DeleteMTR of the key in the same MTR = %v %v", ok, err)
-	}
-	if m.Held() != 1 || len(m.Modified()) != 1 {
-		t.Fatalf("after a delete the MTR holds %d pages, changed %d", m.Held(), len(m.Modified()))
-	}
-	if err := m.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok, _ := tr.Get(k8(299)); ok {
-		t.Fatal("the committed delete did not stick")
-	}
-	noPins(t, tr, "DeleteMTR")
+	eachMode(t, func(t *testing.T, o Options) {
+		tr, _ := newTreeIn(t, o, 4)
+		for i := 0; i < 300; i++ {
+			mustPut(t, tr, k8(i), ridOf(i))
+		}
+		m := tr.Pool().Begin()
+		if ok, err := tr.DeleteMTR(m, k8(1000)); ok || err != nil {
+			t.Fatalf("DeleteMTR of a missing key = %v %v", ok, err)
+		}
+		if m.Held() != 0 {
+			t.Fatalf("a delete that changed nothing still holds %d pages", m.Held())
+		}
+		if ok, err := tr.DeleteMTR(m, k8(299)); !ok || err != nil {
+			t.Fatalf("DeleteMTR = %v %v", ok, err)
+		}
+		ok, err := tr.DeleteMTR(m, k8(299))
+		if o.Concurrency == Crabbing {
+			if ok || !errors.Is(err, ErrMTRHoldsLatches) {
+				t.Fatalf("a second crabbing DeleteMTR in an MTR that latches the leaf = %v %v, want ErrMTRHoldsLatches", ok, err)
+			}
+		} else if ok || err != nil {
+			t.Fatalf("a second DeleteMTR of the key in the same MTR = %v %v", ok, err)
+		}
+		if m.Held() != 1 || len(m.Modified()) != 1 {
+			t.Fatalf("after a delete the MTR holds %d pages, changed %d", m.Held(), len(m.Modified()))
+		}
+		if err := m.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, _ := tr.Get(k8(299)); ok {
+			t.Fatal("the committed delete did not stick")
+		}
+		noPins(t, tr, "DeleteMTR")
+	})
 }
 
 type nthSource struct {
@@ -281,110 +292,114 @@ func evictAllBut(t *testing.T, tr *Tree, src *bufpool.MemSource, key []byte) {
 }
 
 func TestEveryFailurePointInsideOneSplitLeavesTheTreeExactlyAsItWas(t *testing.T) {
-	cases := []splitCase{
-		{"root leaf split", 3, k8, 226, func(b, a Shape) bool { return a.Height > b.Height }},
-		{"leaf split under the root", 3, k8, 600, func(b, a Shape) bool { return a.Leaves > b.Leaves }},
-		{"leaf and parent split", MinFrames(5), bigKey, 40, func(b, a Shape) bool { return a.Internal > b.Internal && a.Height == b.Height }},
-		{"split up to a new root", MinFrames(5), bigKey, 40, func(b, a Shape) bool { return a.Height > b.Height }},
-	}
-	for _, c := range cases {
-		for _, dirty := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s-dirty-%v", c.name, dirty), func(t *testing.T) {
-				build := func() (*Tree, *nthSource, *bufpool.MemSource, map[string]core.RowID) {
-					mem := bufpool.NewMemSource()
-					src := &nthSource{inner: mem}
-					tr, _, err := Create(newPool(t, src, c.frames, bufpool.LRU, bufpool.WriteBack))
-					if err != nil {
-						t.Fatal(err)
-					}
-					model := map[string]core.RowID{}
-					for i := 0; i < c.build; i++ {
-						mustPut(t, tr, c.key(2*i), ridOf(i))
-						model[string(c.key(2*i))] = ridOf(i)
-					}
-					return tr, src, mem, model
-				}
-				key := -1
-				probe, _, _, _ := build()
-				for k := 0; key < 0 && k < 4*c.build; k++ {
-					mid := mustValidate(t, probe)
-					mustPut(t, probe, c.key(2*k+1), ridOf(1))
-					if c.grows(mid, mustValidate(t, probe)) {
-						key = k
-					}
-				}
-				if key < 0 {
-					t.Fatal("no key makes the split this case needs")
-				}
-				failures := 0
-				for at := 1; ; at++ {
-					tr, src, mem, model := build()
-					for j := 1; j < 2*key+1; j += 2 {
-						mustPut(t, tr, c.key(j), ridOf(j))
-						model[string(c.key(j))] = ridOf(j)
-					}
-					evictAllBut(t, tr, mem, c.key(2*key+1))
-					if dirty {
-						for j := 0; j < 3; j++ {
-							mustPut(t, tr, c.key(2*j), ridOf(7000+j))
-							model[string(c.key(2*j))] = ridOf(7000 + j)
-						}
-					}
-					before := mustValidate(t, tr)
-					evictPages := mem.Len()
-					src.n, src.at = 0, at
-					err := tr.Put(c.key(2*key+1), ridOf(1))
-					src.at = 0
-					noPins(t, tr, "the cut-short split")
-					if err == nil {
-						if failures == 0 {
-							t.Fatal("the split did no I/O at all")
-						}
-						t.Logf("%s, dirty %v: cut short at each of %d I/O points", c.name, dirty, failures)
-						break
-					}
-					failures++
-					if !errors.Is(err, errInjected) {
-						t.Fatalf("failure %d (%s) gave %v", at, src.what, err)
-					}
-					after := mustValidate(t, tr)
-					if after != before || mem.Len() != evictPages {
-						t.Fatalf("failure at %s changed the tree: %+v -> %+v, %d pages -> %d", src.what, before, after, evictPages, mem.Len())
-					}
-					checkModel(t, tr, model)
-					mustPut(t, tr, c.key(2*key+1), ridOf(1))
-					model[string(c.key(2*key+1))] = ridOf(1)
-					if s := mustValidate(t, tr); !c.grows(before, s) {
-						t.Fatalf("after the disk healed the Put did not make the split: %+v -> %+v", before, s)
-					}
-					checkModel(t, tr, model)
-				}
-			})
+	eachMode(t, func(t *testing.T, o Options) {
+		cases := []splitCase{
+			{"root leaf split", 3, k8, 226, func(b, a Shape) bool { return a.Height > b.Height }},
+			{"leaf split under the root", 3, k8, 600, func(b, a Shape) bool { return a.Leaves > b.Leaves }},
+			{"leaf and parent split", MinFrames(5), bigKey, 40, func(b, a Shape) bool { return a.Internal > b.Internal && a.Height == b.Height }},
+			{"split up to a new root", MinFrames(5), bigKey, 40, func(b, a Shape) bool { return a.Height > b.Height }},
 		}
-	}
+		for _, c := range cases {
+			for _, dirty := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s-dirty-%v", c.name, dirty), func(t *testing.T) {
+					build := func() (*Tree, *nthSource, *bufpool.MemSource, map[string]core.RowID) {
+						mem := bufpool.NewMemSource()
+						src := &nthSource{inner: mem}
+						tr, _, err := CreateWith(newPool(t, src, c.frames, bufpool.LRU, bufpool.WriteBack), o)
+						if err != nil {
+							t.Fatal(err)
+						}
+						model := map[string]core.RowID{}
+						for i := 0; i < c.build; i++ {
+							mustPut(t, tr, c.key(2*i), ridOf(i))
+							model[string(c.key(2*i))] = ridOf(i)
+						}
+						return tr, src, mem, model
+					}
+					key := -1
+					probe, _, _, _ := build()
+					for k := 0; key < 0 && k < 4*c.build; k++ {
+						mid := mustValidate(t, probe)
+						mustPut(t, probe, c.key(2*k+1), ridOf(1))
+						if c.grows(mid, mustValidate(t, probe)) {
+							key = k
+						}
+					}
+					if key < 0 {
+						t.Fatal("no key makes the split this case needs")
+					}
+					failures := 0
+					for at := 1; ; at++ {
+						tr, src, mem, model := build()
+						for j := 1; j < 2*key+1; j += 2 {
+							mustPut(t, tr, c.key(j), ridOf(j))
+							model[string(c.key(j))] = ridOf(j)
+						}
+						evictAllBut(t, tr, mem, c.key(2*key+1))
+						if dirty {
+							for j := 0; j < 3; j++ {
+								mustPut(t, tr, c.key(2*j), ridOf(7000+j))
+								model[string(c.key(2*j))] = ridOf(7000 + j)
+							}
+						}
+						before := mustValidate(t, tr)
+						evictPages := mem.Len()
+						src.n, src.at = 0, at
+						err := tr.Put(c.key(2*key+1), ridOf(1))
+						src.at = 0
+						noPins(t, tr, "the cut-short split")
+						if err == nil {
+							if failures == 0 {
+								t.Fatal("the split did no I/O at all")
+							}
+							t.Logf("%s, dirty %v: cut short at each of %d I/O points", c.name, dirty, failures)
+							break
+						}
+						failures++
+						if !errors.Is(err, errInjected) {
+							t.Fatalf("failure %d (%s) gave %v", at, src.what, err)
+						}
+						after := mustValidate(t, tr)
+						if after != before || mem.Len() != evictPages {
+							t.Fatalf("failure at %s changed the tree: %+v -> %+v, %d pages -> %d", src.what, before, after, evictPages, mem.Len())
+						}
+						checkModel(t, tr, model)
+						mustPut(t, tr, c.key(2*key+1), ridOf(1))
+						model[string(c.key(2*key+1))] = ridOf(1)
+						if s := mustValidate(t, tr); !c.grows(before, s) {
+							t.Fatalf("after the disk healed the Put did not make the split: %+v -> %+v", before, s)
+						}
+						checkModel(t, tr, model)
+					}
+				})
+			}
+		}
+	})
 }
 
 func TestPagesASplitWritesAreTrustedWithoutCheckingThemAgain(t *testing.T) {
-	tr, _ := newTree(t, 8)
-	for i := 0; i < 227; i++ {
-		mustPut(t, tr, k8(i), ridOf(i))
-	}
-	for id := core.PageID(1); id <= 3; id++ {
-		f, err := tr.Pool().Fetch(id)
-		if err != nil {
-			t.Fatal(err)
+	eachMode(t, func(t *testing.T, o Options) {
+		tr, _ := newTreeIn(t, o, 8)
+		for i := 0; i < 227; i++ {
+			mustPut(t, tr, k8(i), ridOf(i))
 		}
-		v := f.Verified()
-		if err := tr.Pool().Unpin(f, false); err != nil {
-			t.Fatal(err)
+		for id := core.PageID(1); id <= 3; id++ {
+			f, err := tr.Pool().Fetch(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := f.Verified()
+			if err := tr.Pool().Unpin(f, false); err != nil {
+				t.Fatal(err)
+			}
+			if !v {
+				t.Fatalf("page %d was written by the split and is not marked verified", id)
+			}
 		}
-		if !v {
-			t.Fatalf("page %d was written by the split and is not marked verified", id)
+		if h, _ := tr.Height(); h != 2 {
+			t.Fatalf("height %d, want 2: the 227th key must split the root", h)
 		}
-	}
-	if h, _ := tr.Height(); h != 2 {
-		t.Fatalf("height %d, want 2: the 227th key must split the root", h)
-	}
+	})
 }
 
 func TestAScanStartedOnAOneLeafTreeReturnsExactKeysAcrossARootSplit(t *testing.T) {
@@ -419,115 +434,125 @@ func TestAScanStartedOnAOneLeafTreeReturnsExactKeysAcrossARootSplit(t *testing.T
 }
 
 func TestAScanResumesAfterItsLastKeyAndSeesChangesMadeAheadOfIt(t *testing.T) {
-	tr, _ := newTree(t, 8)
-	for i := 0; i < 400; i++ {
-		mustPut(t, tr, k8(i), ridOf(i))
-	}
-	it := tr.Scan(nil, nil)
-	if !it.Next() {
-		t.Fatal(it.Err())
-	}
-	got := []kv{{key: k8(0), rid: it.RowID()}}
-	for i := 1000; i < 2000; i++ {
-		mustPut(t, tr, k8(i), ridOf(i))
-	}
-	for i := 300; i < 350; i++ {
-		if ok, err := tr.Delete(k8(i)); !ok || err != nil {
-			t.Fatal(ok, err)
+	eachMode(t, func(t *testing.T, o Options) {
+		tr, _ := newTreeIn(t, o, 8)
+		for i := 0; i < 400; i++ {
+			mustPut(t, tr, k8(i), ridOf(i))
 		}
-	}
-	mustPut(t, tr, k8(0), ridOf(5))
-	for it.Next() {
-		got = append(got, kv{key: append([]byte(nil), it.Key()...), rid: it.RowID()})
-	}
-	if err := it.Err(); err != nil {
-		t.Fatal(err)
-	}
-	var want []kv
-	for i := 0; i < 2000; i++ {
-		if i < 300 || (i >= 350 && i < 400) || i >= 1000 {
-			want = append(want, kv{key: k8(i), rid: ridOf(i)})
+		it := tr.Scan(nil, nil)
+		if !it.Next() {
+			t.Fatal(it.Err())
 		}
-	}
-	if err := sameKVs(got, want); err != nil {
-		t.Fatal(err)
-	}
+		got := []kv{{key: k8(0), rid: it.RowID()}}
+		for i := 1000; i < 2000; i++ {
+			mustPut(t, tr, k8(i), ridOf(i))
+		}
+		for i := 300; i < 350; i++ {
+			if ok, err := tr.Delete(k8(i)); !ok || err != nil {
+				t.Fatal(ok, err)
+			}
+		}
+		mustPut(t, tr, k8(0), ridOf(5))
+		for it.Next() {
+			got = append(got, kv{key: append([]byte(nil), it.Key()...), rid: it.RowID()})
+		}
+		if err := it.Err(); err != nil {
+			t.Fatal(err)
+		}
+		var want []kv
+		for i := 0; i < 2000; i++ {
+			if i < 300 || (i >= 350 && i < 400) || i >= 1000 {
+				want = append(want, kv{key: k8(i), rid: ridOf(i)})
+			}
+		}
+		if err := sameKVs(got, want); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestAnIteratorHoldsNoPinLatchOrTreeLockBetweenNextCalls(t *testing.T) {
-	tr, _ := newTree(t, 4)
-	for i := 0; i < 1000; i++ {
-		mustPut(t, tr, k8(i), ridOf(i))
-	}
-	it := tr.Scan(nil, nil)
-	var last []byte
-	n := 0
-	for it.Next() {
-		if last != nil && bytes.Compare(last, it.Key()) >= 0 {
-			t.Fatalf("scan returned % 02X after % 02X", it.Key(), last)
+	eachMode(t, func(t *testing.T, o Options) {
+		tr, _ := newTreeIn(t, o, 4)
+		for i := 0; i < 1000; i++ {
+			mustPut(t, tr, k8(i), ridOf(i))
 		}
-		last = append(last[:0], it.Key()...)
-		noPins(t, tr, "an open scan")
-		if !tr.mu.TryLock() {
-			t.Fatal("the scan holds the tree lock between Next calls")
-		}
-		tr.mu.Unlock()
-		if n%100 == 0 {
-			mustPut(t, tr, append(k8(n), 0), ridOf(n))
-			if ok, err := tr.Delete(k8(n + 50)); !ok || err != nil {
-				t.Fatalf("Delete during a scan = %v %v", ok, err)
+		it := tr.Scan(nil, nil)
+		var last []byte
+		n := 0
+		for it.Next() {
+			if last != nil && bytes.Compare(last, it.Key()) >= 0 {
+				t.Fatalf("scan returned % 02X after % 02X", it.Key(), last)
 			}
+			last = append(last[:0], it.Key()...)
+			noPins(t, tr, "an open scan")
+			if !tr.mu.TryLock() {
+				t.Fatal("the scan holds the tree lock between Next calls")
+			}
+			tr.mu.Unlock()
+			if n%100 == 0 {
+				mustPut(t, tr, append(k8(n), 0), ridOf(n))
+				if ok, err := tr.Delete(k8(n + 50)); !ok || err != nil {
+					t.Fatalf("Delete during a scan = %v %v", ok, err)
+				}
+			}
+			n++
 		}
-		n++
-	}
-	if err := it.Err(); err != nil {
-		t.Fatal(err)
-	}
-	if n < 990 {
-		t.Fatalf("the scan returned only %d keys", n)
-	}
-	mustValidate(t, tr)
+		if err := it.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if n < 990 {
+			t.Fatalf("the scan returned only %d keys", n)
+		}
+		mustValidate(t, tr)
+	})
 }
 
 func TestMutatorsGivenAFinishedOrReadLatchingMTRFailAndChangeNothing(t *testing.T) {
-	tr, src := newTree(t, 8)
-	for i := 0; i < 226; i++ {
-		mustPut(t, tr, k8(i), ridOf(i))
-	}
-	done := tr.Pool().Begin()
-	if err := done.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if err := tr.PutMTR(done, k8(1), ridOf(9)); !errors.Is(err, bufpool.ErrMTRDone) {
-		t.Fatalf("PutMTR with a committed MTR gave %v", err)
-	}
-	if _, err := tr.DeleteMTR(done, k8(1)); !errors.Is(err, bufpool.ErrMTRDone) {
-		t.Fatalf("DeleteMTR with a committed MTR gave %v", err)
-	}
-	for _, key := range [][]byte{k8(3), k8(5000)} {
-		m := tr.Pool().Begin()
-		f, err := m.Fetch(tr.Root())
-		if err != nil {
+	eachMode(t, func(t *testing.T, o Options) {
+		tr, src := newTreeIn(t, o, 8)
+		for i := 0; i < 226; i++ {
+			mustPut(t, tr, k8(i), ridOf(i))
+		}
+		done := tr.Pool().Begin()
+		if err := done.Commit(); err != nil {
 			t.Fatal(err)
 		}
-		if err := m.RLatch(f); err != nil {
-			t.Fatal(err)
+		if err := tr.PutMTR(done, k8(1), ridOf(9)); !errors.Is(err, bufpool.ErrMTRDone) {
+			t.Fatalf("PutMTR with a committed MTR gave %v", err)
 		}
-		if err := tr.PutMTR(m, key, ridOf(9)); !errors.Is(err, bufpool.ErrUpgrade) {
-			t.Fatalf("PutMTR(% 02X) while the MTR read-latches the root gave %v, want ErrUpgrade", key, err)
+		if _, err := tr.DeleteMTR(done, k8(1)); !errors.Is(err, bufpool.ErrMTRDone) {
+			t.Fatalf("DeleteMTR with a committed MTR gave %v", err)
 		}
-		if err := m.Abort(); err != nil {
-			t.Fatal(err)
+		for _, key := range [][]byte{k8(3), k8(5000)} {
+			m := tr.Pool().Begin()
+			f, err := m.Fetch(tr.Root())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.RLatch(f); err != nil {
+				t.Fatal(err)
+			}
+			want := bufpool.ErrUpgrade
+			if o.Concurrency == Crabbing {
+				want = ErrMTRHoldsLatches
+			}
+			if err := tr.PutMTR(m, key, ridOf(9)); !errors.Is(err, want) {
+				t.Fatalf("PutMTR(% 02X) while the MTR read-latches the root gave %v, want %v", key, err, want)
+			}
+			if err := m.Abort(); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	model := map[string]core.RowID{}
-	for i := 0; i < 226; i++ {
-		model[string(k8(i))] = ridOf(i)
-	}
-	checkModel(t, tr, model)
-	if src.Len() != 1 {
-		t.Fatalf("the refused calls left %d pages", src.Len())
-	}
+		model := map[string]core.RowID{}
+		for i := 0; i < 226; i++ {
+			model[string(k8(i))] = ridOf(i)
+		}
+		checkModel(t, tr, model)
+		if src.Len() != 1 {
+			t.Fatalf("the refused calls left %d pages", src.Len())
+		}
+	})
 }
 
 func TestALeafThatStopsBeingALeafBeforeItIsLatchedIsCorrupt(t *testing.T) {

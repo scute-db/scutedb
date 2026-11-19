@@ -190,6 +190,9 @@ func (t *Tree) plan(m *bufpool.MTR, path []step, cur image) ([]level, error) {
 		if cur.id == t.root {
 			return levels, nil
 		}
+		if len(path) == 0 {
+			return nil, fmt.Errorf("%w: page %d must split, but its parent is not on the path", ErrCorrupt, cur.id)
+		}
 		up := path[len(path)-1]
 		path = path[:len(path)-1]
 		pv, psnap, err := t.snapshot(m, up.id)
@@ -235,23 +238,27 @@ func (t *Tree) claim(m *bufpool.MTR, levels []level) error {
 		}
 		var err error
 		if lv.img.id == t.root {
-			if lv.left, err = fresh(m, kind); err != nil {
+			if lv.left, err = t.fresh(m, kind); err != nil {
 				return err
 			}
 		}
-		if lv.right, err = fresh(m, kind); err != nil {
+		if lv.right, err = t.fresh(m, kind); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func fresh(m *bufpool.MTR, kind page.Kind) (*bufpool.Frame, error) {
+func (t *Tree) fresh(m *bufpool.MTR, kind page.Kind) (*bufpool.Frame, error) {
 	f, err := m.NewPage(kind)
 	if err != nil {
 		return nil, err
 	}
-	return f, m.WLatch(f)
+	if err := m.WLatch(f); err != nil {
+		return nil, err
+	}
+	t.note(traceFresh, f)
+	return f, nil
 }
 
 func (t *Tree) apply(levels []level) error {

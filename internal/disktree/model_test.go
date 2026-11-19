@@ -86,70 +86,72 @@ func (d *treeDriver) get(key []byte) {
 }
 
 func TestRandomOperationsMatchAMapThroughATinyPool(t *testing.T) {
-	steps := 12000
-	if testing.Short() {
-		steps = 3000
-	}
-	configs := []struct {
-		pol    bufpool.Policy
-		mode   bufpool.Mode
-		frames int
-		maxKey int
-	}{
-		{bufpool.LRU, bufpool.WriteBack, 8, 40},
-		{bufpool.Clock, bufpool.WriteBack, 8, 300},
-		{bufpool.LRUK, bufpool.WriteThrough, 8, 1000},
-		{bufpool.LRUK, bufpool.WriteBack, 5, 12},
-	}
-	for ci, c := range configs {
-		t.Run(fmt.Sprintf("%s-%s-%dframes-keys%d", c.pol, c.mode, c.frames, c.maxKey), func(t *testing.T) {
-			r := rand.New(rand.NewSource(int64(ci) + 99))
-			src := bufpool.NewMemSource()
-			pool := newPool(t, src, c.frames, c.pol, c.mode)
-			tr, root, err := Create(pool)
-			if err != nil {
-				t.Fatal(err)
-			}
-			d := &treeDriver{t: t, tr: tr, model: map[string]core.RowID{}}
-			fresh := func() []byte {
-				n := 1 + r.Intn(c.maxKey)
-				if r.Intn(4) == 0 {
-					n = 1 + r.Intn(4)
+	eachMode(t, func(t *testing.T, o Options) {
+		steps := 12000
+		if testing.Short() {
+			steps = 3000
+		}
+		configs := []struct {
+			pol    bufpool.Policy
+			mode   bufpool.Mode
+			frames int
+			maxKey int
+		}{
+			{bufpool.LRU, bufpool.WriteBack, 8, 40},
+			{bufpool.Clock, bufpool.WriteBack, 8, 300},
+			{bufpool.LRUK, bufpool.WriteThrough, 8, 1000},
+			{bufpool.LRUK, bufpool.WriteBack, 5, 12},
+		}
+		for ci, c := range configs {
+			t.Run(fmt.Sprintf("%s-%s-%dframes-keys%d", c.pol, modeFor(o, c.mode), c.frames, c.maxKey), func(t *testing.T) {
+				r := rand.New(rand.NewSource(int64(ci) + 99))
+				src := bufpool.NewMemSource()
+				pool := newPool(t, src, c.frames, c.pol, modeFor(o, c.mode))
+				tr, root, err := CreateWith(pool, o)
+				if err != nil {
+					t.Fatal(err)
 				}
-				k := make([]byte, n)
-				r.Read(k)
-				return k
-			}
-			for i := 0; i < steps; i++ {
-				op := r.Intn(36)
-				if i < steps/3 && op%6 == 2 {
-					op = 0
+				d := &treeDriver{t: t, tr: tr, model: map[string]core.RowID{}}
+				fresh := func() []byte {
+					n := 1 + r.Intn(c.maxKey)
+					if r.Intn(4) == 0 {
+						n = 1 + r.Intn(4)
+					}
+					k := make([]byte, n)
+					r.Read(k)
+					return k
 				}
-				key := d.pick(r.Intn, fresh)
-				d.do(op, key, fresh(), core.RowID{Page: core.PageID(r.Uint32()), Slot: uint16(i)})
-				if i%2000 == 0 {
-					mustValidate(t, tr)
+				for i := 0; i < steps; i++ {
+					op := r.Intn(36)
+					if i < steps/3 && op%6 == 2 {
+						op = 0
+					}
+					key := d.pick(r.Intn, fresh)
+					d.do(op, key, fresh(), core.RowID{Page: core.PageID(r.Uint32()), Slot: uint16(i)})
+					if i%2000 == 0 {
+						mustValidate(t, tr)
+					}
 				}
-			}
-			s := mustValidate(t, tr)
-			if s.Keys != len(d.model) {
-				t.Fatalf("tree holds %d keys, model holds %d", s.Keys, len(d.model))
-			}
-			checkModel(t, tr, d.model)
-			st := pool.Stats()
-			if st.Evictions == 0 {
-				t.Fatal("the pool never evicted; the test is not exercising eviction")
-			}
-			t.Logf("height %d, %d pages, %d keys, %d evictions, hit ratio %.3f", s.Height, s.Pages(), s.Keys, st.Evictions, st.HitRatio())
+				s := mustValidate(t, tr)
+				if s.Keys != len(d.model) {
+					t.Fatalf("tree holds %d keys, model holds %d", s.Keys, len(d.model))
+				}
+				checkModel(t, tr, d.model)
+				st := pool.Stats()
+				if st.Evictions == 0 {
+					t.Fatal("the pool never evicted; the test is not exercising eviction")
+				}
+				t.Logf("height %d, %d pages, %d keys, %d evictions, hit ratio %.3f", s.Height, s.Pages(), s.Keys, st.Evictions, st.HitRatio())
 
-			if err := pool.FlushAll(); err != nil {
-				t.Fatal(err)
-			}
-			again, err := Open(newPool(t, src, 3, bufpool.Clock, bufpool.WriteBack), root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			checkModel(t, again, d.model)
-		})
-	}
+				if err := pool.FlushAll(); err != nil {
+					t.Fatal(err)
+				}
+				again, err := OpenWith(newPool(t, src, 3, bufpool.Clock, bufpool.WriteBack), root, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkModel(t, again, d.model)
+			})
+		}
+	})
 }
