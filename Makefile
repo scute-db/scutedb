@@ -60,6 +60,9 @@ fuzz:
 	go test ./internal/disktree/ -run=XXX -fuzz=FuzzTreeMatchesAMap -fuzztime=30s
 	go test ./internal/disktree/ -run=XXX -fuzz=FuzzCorruptPagesNeverPanic -fuzztime=30s
 	go test ./internal/bufpool/ -run=XXX -fuzz=FuzzMiniTransactionsAgreeWithAModel -fuzztime=30s
+	go test ./internal/record/ -run=XXX -fuzz='^FuzzDecodeNeverPanicsAndAcceptsOnlyCanonicalRows$$' -fuzztime=30s
+	go test ./internal/record/ -run=XXX -fuzz='^FuzzDecodeKeyNeverPanicsAndIsStable$$' -fuzztime=30s
+	go test ./internal/catalog/ -run=XXX -fuzz='^FuzzCatalogDecodeNeverPanicsAndIsCanonical$$' -fuzztime=30s
 
 demo-nulls:
 	go run ./cmd/scutedb-demo nulls
@@ -90,3 +93,6 @@ demo-latch:
 
 demo-crabbing:
 	go run ./cmd/scutedb-demo crabbing
+
+demo-record:
+	go run ./cmd/scutedb-demo record

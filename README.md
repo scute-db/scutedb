@@ -6,11 +6,8 @@ A *scute* is one of the bony plates that make up a turtle's shell. A shell is
 made of plates; a database file is made of pages. 
 
 
-**Status:** Phases 0, A and B complete. A storage manager allocates and recycles
-pages, a buffer pool keeps the hot ones in memory and is safe for many
-goroutines, and the B+Tree lives on disk, survives a restart, changes through
-all-or-nothing mini-transactions, and lets many readers and writers in at once
-with latch crabbing.
+**Status:** Phases 0, A and B complete. Phase C is under way: rows have types and a
+byte format that survives schema changes, and a catalog describes every table.
 
 ---
 
@@ -27,6 +24,7 @@ make demo-pagestore        # free lists, checkpoints, and twenty kill -9 restart
 make demo-bufpool          # LRU vs LRU-K under a scan, and a disk B+Tree that survives a restart
 make demo-latch            # a deadlock caught and released, lock order, lock striping
 make demo-crabbing         # coarse lock vs latch crabbing at 1/2/4/8 goroutines
+make demo-record           # a row byte by byte, an old row under a new schema, keys that sort as bytes
 ```
 
 ---
@@ -38,7 +36,7 @@ make demo-crabbing         # coarse lock vs latch crabbing at 1/2/4/8 goroutines
 | **0** | Foundations — interfaces, the naive database, pages | **done** |
 | **A** | Bytes & the B+Tree | **done** |
 | **B** | Persistence — storage manager, buffer pool, locking | **done** |
-| C | A real data store — schema, rows, indexes | |
+| C | A real data store — schema, rows, indexes | **in progress** |
 | D | Transactions — WAL, recovery, 2PL, MVCC | |
 | E | Beyond — LSM engine, Raft, server, query planner | |
 
@@ -1719,6 +1717,171 @@ Run it: `make demo-crabbing`.
 
 ---
 
+## Phase C — A real data store
+
+### `0x0E` Records, schema, and types
+
+Until now a page stored keys and row ids. This step defines what a **row** is: a
+list of typed values turned into bytes. It also adds the **catalog**, the list of
+tables that says what each row's bytes mean.
+
+In short: a row is a small header, a null bitmap, a fixed area where every number
+has a fixed seat, and a tail of strings. Every row says which schema version
+wrote it, so old rows still read correctly after `ADD COLUMN` and `DROP COLUMN`.
+
+**Five types.** `int64`, `float64`, `bool`, `text`, `bytes`. A `record.Value` holds
+one of them, or a NULL of one of them. A **schema** is a version number plus a
+list of columns. Each column has an id, a name, a type, NULL or NOT NULL, and an
+optional default.
+
+**The row, byte by byte.** `users(id int64 NOT NULL, name text, age int64,
+score float64, active bool NOT NULL, avatar bytes)` holding
+`(42, "suhail", NULL, 9.1, true, x'cafe')` is 42 bytes. Real output of
+`make demo-record`:
+
+```
+bytes 0..1    0001               schema version
+bytes 2..3    0006               column count
+byte  4       04                 null bitmap ..N...--  (age is NULL)
+bytes 5..12   000000000000002a   id = 42
+bytes 13..20  0000000000000000   age = NULL  (seat kept, zeroed)
+bytes 21..28  4022333333333333   score = 9.1
+byte  29      01                 active = true
+bytes 30..31  0006               name ends at var byte 6
+bytes 32..33  0008               avatar ends at var byte 8
+bytes 34..39  73756861696c       name = "suhail"
+bytes 40..41  cafe               avatar = x'cafe'
+```
+
+The rule that matters: **every fixed-width column always keeps its seat**, even
+when it is NULL. So `score` is at byte 21 in every row of this schema, whatever
+the strings hold. Strings live at the end, and each one has a 2-byte **end
+offset**, so string *k* is the bytes between end *k-1* and end *k*.
+
+`0x04` made a NULL cost zero bytes. Here a NULL `int64` costs 8 zero bytes. That
+is a trade: a few bytes for a column whose position never moves. An empty string
+and a NULL are still different: in the demo the two rows are both 36 bytes and
+differ in exactly 1 byte, the bitmap.
+
+`record.Field(resolve, schema, row, i)` reads one column and never touches the
+bytes of any other column. A test breaks one string's end offset and shows
+`Field` still reads every column that does not depend on it, while a full
+`Decode` reports the damage. Measured with `go test -bench` on an Apple M1 Pro,
+on a 64-column row: `Decode` of all 64 columns takes 826 ns; `Field` takes
+100 ns for column 0, 100 ns for column 62, and 134 ns for column 63 (bytes,
+which are copied out). Encoding the 42-byte row above takes 51 ns and one
+allocation; decoding it takes 93 ns.
+
+**Schema evolution.** Every row starts with the schema version that wrote it.
+`Decode` asks a **resolver** (a function from version to schema) for that old
+schema, then matches columns **by id, never by position or name**:
+
+- a column the row has and the target has: read it from the row;
+- a column added later: use its default, or NULL;
+- a column dropped since: skip its bytes.
+
+Column ids are never reused. Real demo output after `ADD country DEFAULT 'IN'`,
+`DROP age`, `ADD age text`:
+
+```
+v1  id#1 name#2 age#3 score#4 active#5 avatar#6
+v4  id#1 name#2 score#4 active#5 avatar#6 country#7 age#8
+
+the version-1 row (7, "asha", 31, 8.5, false, NULL) read as v4:
+  country  #7  "IN"   not in the row: default
+  age      #8  NULL   not in the row: NULL
+```
+
+The old `age` (31) is still in that row's bytes, but no column has id 3 any
+more, so it is skipped. The new `age` is a different column. Reading the row
+costs no rewrite: the old row is 38 bytes and stays 38 bytes until it is written
+again (36 bytes at v4).
+
+**Keys that sort as plain bytes.** An index compares keys with `bytes.Compare`
+and knows nothing about types. `record.EncodeKey(types, values)` makes that
+work for a tuple of columns:
+
+```
+NULL           00                       sorts before every value
+int64 / float  01 + 8 order-preserving bytes (sign bit flipped, from 0x03)
+bool           01 00 or 01 01
+text / bytes   01 + bytes with 00 written as 00 ff, then 00 00 at the end
+```
+
+The end marker is what makes tuples work. Gluing the raw values together sorts
+`("ab", 1)` before `("a", 9)`, which is wrong. With the marker, `"a"` ends in
+`00 00`, which is smaller than any next character, so `("a", 9)` comes first.
+No key is a prefix of another key, so `0x10` can append a 6-byte RowID and the
+order still holds (a test checks this).
+
+**The catalog.** `internal/catalog` holds every `TableDef`: id, name, the full
+list of schema versions, the primary key, the indexes (each with `Unique` and
+`Kind`, `BTree` or `Bitmap`), the heap's first page, each index's root page, and
+`NextColumnID`. DDL: `CreateTable`, `DropTable`, `AddColumn`, `DropColumn`,
+`CreateIndex`, `DropIndex`, `Lookup`. Every table needs a NOT NULL primary key,
+and it becomes a unique B-tree index named `primary` (MySQL names it `PRIMARY`).
+The checks: names are 1 to 63 ASCII letters, digits or `_`, case-insensitive and
+unique; no unknown or repeated columns; a NOT NULL column added later needs a
+default; a column used by an index cannot be dropped; a bitmap index cannot be
+unique; the primary index cannot be dropped. A refused DDL changes nothing.
+Case folding is ASCII only: `USERS` finds `users`, but the Kelvin sign `K`
+(U+212A) never finds `k`, so a look-alike name can never drop a real table.
+
+`Encode` turns the whole catalog into bytes (`SCAT`, a format byte, then every
+table). The empty catalog is 14 bytes; the demo's one-table catalog is 359.
+`Decode` checks every rule above again, plus the history rules: versions go up;
+an id keeps its name, type, NULL rule and default; a dropped id never comes
+back; a NOT NULL column added after version 1 has a default; every primary key
+column is in every version. Without the last two, bad bytes could make every
+old row unreadable, or give every old row the same primary key. It rejects
+anything else.
+
+**How the real ones do it.**
+- Postgres also gives each column a number that is never reused. Since version
+  11, `ADD COLUMN ... DEFAULT` does not rewrite the table: old rows read the
+  default from the catalog, like here. `DROP COLUMN` only marks the column
+  dropped. A NULL takes no space, so Postgres caches column offsets only up to
+  the first NULL or variable-length column.
+- MySQL InnoDB puts a list of string lengths and a null bitmap before the
+  values. Since 8.0.29 a row carries a version, so columns can be added and
+  dropped instantly.
+- SQLite starts each record with one small type code per column. Finding column
+  *k* means adding up the sizes of the *k-1* before it. Columns are matched by
+  position, which is why its `DROP COLUMN` rewrites the whole table.
+- FoundationDB and CockroachDB encode strings in keys with the same `00 -> 00 ff`
+  escape. Postgres and InnoDB instead call a compare function for each type.
+
+**How it is tested.** Both packages have 100% statement coverage. A property
+test checks 270,000 pairs of random tuples: byte order equals value order. A
+model test runs 3,000 random steps against a plain Go map: 895 schema versions,
+1,208 rows, 518,978 decode checks. A second model test runs 20,000 random DDL
+operations against a small reference (2,229 accepted, 17,771 refused, each with
+the expected error). Every cut-off of a valid catalog is rejected; of 2,520
+single-byte changes to a 504-byte catalog, 1,963 are rejected and the other 557
+decode to another valid catalog that re-encodes to exactly those bytes. Five fuzz
+targets ran with `-parallel 2`: row decode 4.36M runs in 45 s, key decode 4.88M
+in 45 s, row round trip 2.82M in 30 s, key order 3.36M in 30 s, catalog decode
+6.82M in 60 s. Thirteen planted bugs were each caught. A later review planted 39
+more that slipped past (a `>` turned into `>=`, a lock removed, a check
+skipped); each now has a test that fails on it. A removed catalog lock shows up
+as a DATA RACE in a test where every DDL method runs at once under `-race`.
+
+**Known limits.**
+- `Field` reads only its column's bytes, but finding them walks the schema's
+  column types on every call. A real engine caches that walk.
+- A row is at most 65,535 bytes and 1,600 columns (Postgres's limit). The heap
+  in `0x0F` will cap rows lower, at what fits in a page.
+- Text sorts by raw bytes: no collations, so `"Z"` sorts before `"a"`.
+- In keys, `-0` equals `0`, and every NaN is equal and sorts after `+Inf`.
+- Old schema versions are kept forever; nothing rewrites old rows yet.
+- No `RENAME`, no type change, no NULL / NOT NULL change.
+- The catalog is only bytes in memory here. `0x10` stores it in pages, and it is
+  crash-safe only after a clean checkpoint until the log arrives in `0x14`.
+
+Run it: `make demo-record`.
+
+---
+
 ## Layout
 
 ```
@@ -1739,6 +1902,8 @@ internal/
   bufpool/          buffer pool: frames, pins, latches, mini-transactions, LRU / Clock / LRU-K
   disktree/         the B+Tree on disk: nodepage pages reached through the pool, coarse lock or latch crabbing
   latch/            lock striping, ordered locking, a cancellable mutex
+  record/           typed values, the row format, schema evolution, order-preserving composite keys
+  catalog/          tables, schema history, indexes, DDL checks, the catalog as bytes
 ```
 
 ## Conventions
