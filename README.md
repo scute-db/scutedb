@@ -7,7 +7,8 @@ made of plates; a database file is made of pages.
 
 
 **Status:** Phases 0, A and B complete. Phase C is under way: rows have types and a
-byte format that survives schema changes, and a catalog describes every table.
+byte format that survives schema changes, a catalog describes every table, and a
+heap file stores rows in slotted pages under RowIDs that never change.
 
 ---
 
@@ -25,6 +26,7 @@ make demo-bufpool          # LRU vs LRU-K under a scan, and a disk B+Tree that s
 make demo-latch            # a deadlock caught and released, lock order, lock striping
 make demo-crabbing         # coarse lock vs latch crabbing at 1/2/4/8 goroutines
 make demo-record           # a row byte by byte, an old row under a new schema, keys that sort as bytes
+make demo-heap             # a slotted page in hex, a tombstone vs a free slot, a moved row, the FSM rebuilt
 ```
 
 ---
@@ -1880,6 +1882,176 @@ as a DATA RACE in a test where every DDL method runs at once under `-race`.
 
 Run it: `make demo-record`.
 
+### `0x0F` Heap file and slotted pages
+
+A table's rows need a home on disk. A **heap file** is that home: a chain of pages
+that holds rows in no order at all ("heap" means an unsorted pile). Indexes, which
+come next, will point into it. The new package is `internal/heap`. Its pages are
+`page.KindHeap` pages reached through the buffer pool.
+
+In short: each page keeps a slot directory at the front and the rows at the back; a
+row's address (its **RowID**, page plus slot) never changes, even when the row grows
+too big for its page and has to live somewhere else.
+
+**The slotted page.** The slot directory grows forward from the header; row bytes
+grow backward from the end of the page; the free gap sits in between.
+
+```
+0        16        24                                                       4096
+| header | next    | slot 0 | slot 1 | slot 2 | -> free gap <- | row 2 | row 1 | row 0 |
+| 16 B   | owner   |  8 bytes each            |                |  grows backward       |
+```
+
+- `next` (4 bytes) is the next page of the chain; 0 ends it. `owner` (4 bytes) is the
+  first page of the heap, so a page from another heap is caught at once.
+- A **slot** is 8 bytes: offset, capacity, length (2 bytes each), state, flags.
+- Every row starts with a 28-byte **tuple header** `{xmin u64, xmax u64, prev RowID,
+  head RowID}`. It is all zeros now. MVCC (`0x19`) fills it in with no format change.
+
+Three rows, from `make demo-heap`. Header bytes 8..11 say free space runs from
+`0x30` (48) to `0x0f85` (3973). Slot 0 says offset `0x0fd6`, capacity and length
+`0x2a` (42 = 28 + 14), state 1 (live):
+
+```
+0010  00 00 00 00 00 00 00 01  0f d6 00 2a 00 2a 01 00  |...........*.*..|
+0fe5  00 00 00 00 00 00 00 00  00 00 00 00 00 61 6c 69  |.............ali|
+0ff5  63 65 3a 65 6e 67 69 6e  65 65 72                 |ce:engineer|
+```
+
+**Four slot states.**
+
+```
+state      what it holds                          can a new row take it?
+free       nothing (offset, capacity 0)           yes, before any new slot
+live       a row (or a moved row's copy)          no
+tombstone  a deleted row, bytes kept              no, not until Reclaim
+moved      a 6-byte pointer to the row's copy     no
+```
+
+`Delete` makes a tombstone and keeps every byte, so an undo (`0x15`) only flips the
+state back. `Reclaim(rid)` turns it free. The layer above calls it when it is safe:
+at once without transactions, after commit with them, by vacuum with MVCC. In the
+demo, deleting bob leaves his 40 bytes in place; an insert then gets a new slot 3;
+after `Reclaim`, the next insert reuses slot 1.
+
+**Rows that grow: stable RowIDs.** `Update` always returns the original RowID.
+
+1. The new value fits the slot's **capacity** (the bytes it owns): write in place. A
+   shrink keeps the old capacity, so growing back, or an undo, never needs new space.
+2. It fits the page: give the slot a bigger area. If the free bytes are scattered,
+   **compact** first: slide every row to the page end. Bytes move; slot numbers never.
+3. It does not fit: **move** it. The copy goes to another page and starts with a
+   6-byte *origin* (its own RowID). The old slot keeps its capacity and becomes
+   *moved*: its first 6 bytes point at the copy.
+
+```
+page 1, slot 0: moved  [00 00 00 02 00 01] --> page 2, slot 1: [00 00 00 01 00 00][tuple header][alice:xx...]
+                        page 2, slot 1                          origin page 1, slot 0
+```
+
+A read follows at most one hop. A second move writes the new address into the
+**original** slot and frees the old copy, so no chain of pointers builds up. In the
+demo alice grows to 1506 bytes and moves to `{2 1}`, then to 3006 bytes and moves to
+`{3 1}`; `{2 1}` is free again and a read takes one hop.
+
+A move is **two mini-transactions** (MTRs, from `0x0C`). The first inserts the copy,
+latching only its page. The second latches the original page (and the old copy's
+page, lower page id first), checks the row is still the one it saw, and writes the
+pointer. If a delete or another move got there first, the copy is removed and the
+update starts again. Why not one MTR? The copy's page may have a lower id than the
+row's page, and rule C4 lets us hold two heap pages only in ascending order.
+
+**The free space map** (FSM) remembers, per page, how many bytes are free. It lives in
+memory and is only a **hint**: an insert picks a page from it (newest page first),
+write-latches the page, and checks again. If the page is full after all, the insert
+corrects the hint and tries another page. It asks for room for the record plus one
+new slot entry (8 bytes), so a page that refuses always drops below the ask and is
+never picked twice for the same insert. The price: a page with a free slot but only
+the bare record's room is skipped. A hint is written after the latch is let
+go. `Open` rebuilds the map by walking the chain once: in the demo, three pages read,
+and the rebuilt map equals the old one (70, 1616 and 888 free bytes).
+
+Postgres keeps its FSM on disk, in a separate `_fsm` file: a small tree with one byte
+per heap page (free space in 32-byte steps), so a big table opens without a scan.
+ScuteDB does not build that; its map costs one read per page at open.
+
+**Locks.** A heap mutex guards the chain: only one goroutine adds a page at a time,
+and adding a page (allocate, link from the old last page, first insert) is one MTR.
+Rule C4: heap mutex, then heap page latches, one at a time or by ascending page id.
+`extend` refuses (`ErrLockOrder`) if its MTR still holds any page. Each FSM number is
+an atomic counter, so writing a hint takes no lock at all. A reader of a moved row
+latches both pages in ascending id order, so it never sees a half-done move.
+
+**Scans** walk the chain and each page's slots in order. A moved row comes back under
+its original RowID, at its original slot; copies are skipped. A scan keeps at most one
+page of rows and holds no latch or pin between `Next` calls (rule C3). It resumes
+after the last slot it read on the current page, then re-reads the `next` link, so
+pages added during the scan are seen. A row that lives through the whole scan comes
+back exactly once, even while other goroutines move it.
+
+**API.** `Create`, `Open(pool, head)`, `Insert`, `Read`, `ReadTuple`, `Update`,
+`Delete`, `Reclaim`, `Scan`, `Stats`, `Validate`, `FreeSpace`, `PageImage`. Each change
+also has an MTR form (`CreateMTR`, `InsertMTR`, `UpdateMTR`, `DeleteMTR`,
+`ReclaimMTR`) so `0x14` can log it and `0x15` can attach undo with `m.SetUndo`. A heap
+change must start in an MTR that holds no page (`ErrMTRBusy`): one heap change per
+MTR. `*Heap` satisfies `storage.Engine` in autocommit. Sizes are named constants:
+`MaxRecordSize` = 4030, `TupleHeaderSize` = 28, `SlotSize` = 8, `MaxSlots` = 1024.
+
+**How full is a page?** From the demo: 113 rows with an empty payload, 29 with
+100-byte payloads, 3 with 1000-byte payloads (each row costs 8 + 28 bytes on top of
+its payload). At most 509 slots fit physically, under the cap of 1024 that keeps
+`page<<10 | slot` a valid bitmap key for `0x11`. A row over 4030 bytes gets
+`ErrRecordTooLarge`.
+
+**How others do it.**
+
+- **Postgres** has the same slotted page (4-byte *line pointers*). A row's address is
+  its `ctid` (block, offset). An UPDATE writes a new version, so the ctid changes and
+  every index gets a new entry. **HOT** (heap-only tuples) avoids that when the new
+  version fits on the same page and no indexed column changed: indexes keep pointing
+  at the old line pointer, which leads to the new version. Big values go to
+  **TOAST**: compressed, or cut into chunks in a side table. ScuteDB has no TOAST.
+- **InnoDB** (MySQL) has no heap. Rows live inside the primary key B+Tree (a
+  *clustered* index), and secondary indexes store the primary key, not an address.
+  Rows move freely during page splits; a secondary lookup pays a second tree descent.
+- **SQLite** stores each table as a B-tree keyed by rowid, with overflow pages for
+  big rows.
+
+**Tests.** 87 tests and 2 fuzz targets, 94.6% coverage, 1.5 s (12.0 s with `-race`):
+page-level edits and 40 kinds of damaged page (13 of them just one step past a limit); a model test (12 seeds x 1500 random
+operations against a map, 4-frame pool); RowIDs stable through 1200 random updates;
+reopen after `FlushAll` and checkpoint, with the same FSM; every operation cut short
+at each disk call it makes (it must leave the heap as it was); interleavings forced
+by a hook (a delete or a rival move between the two MTRs of a move); and a `-race`
+stress test: 6 writers, 2 scanners, a `Validate` loop, 60 rows that every scan must
+return exactly once. Fuzzing ran clean for 45 s each: 2,192,695 page edits and
+352,782 operation scripts. 14 planted bugs were each caught, among them a RowID
+that changes on a move, an old copy left after a second move, a shrink that lowers
+capacity, a delete that wipes a tombstone, a slot cap off by one, a stale FSM hint
+never corrected, a page latch held while taking the heap mutex, and a scan that
+stops at the old last page. A later mutation pass made 47 one-line changes to the
+code (a `<` turned into `<=`, a check, a byte wipe or a hint update dropped); each one
+now makes a named test fail.
+
+**Known limits**, each deliberate:
+
+- No TOAST: a row must fit in one page.
+- The FSM is in memory: `Open` reads every page, and picking a page looks at every
+  hint. A hint can be stale after an aborted MTR until that page is touched again.
+- If a caller aborts the MTR that writes a move's pointer, the copy stays as an
+  **orphan**: valid, counted in `Stats.Copies`, but unused. Vacuum (`0x19`) cleans it.
+  An autocommit `Update` can leave one too, but only if both its pointer write and
+  its cleanup fail (for example every frame pinned by others, a pool smaller than
+  the sizing rule). The row still reads its old value and `Update` returns the error.
+- Pages are never given back to the store (rule C2), and tombstones wait for
+  `Reclaim`.
+- Only rows that live through a whole scan are promised; a row inserted into an early
+  free slot during the scan may be missed.
+- Nothing is logged yet: the file is consistent only after a clean `FlushAll` and
+  checkpoint (rule C10).
+
+Run it: `make demo-heap`.
+
 ---
 
 ## Layout
@@ -1901,6 +2073,7 @@ internal/
   pagestore/        page allocation, free list, meta page, checkpoints
   bufpool/          buffer pool: frames, pins, latches, mini-transactions, LRU / Clock / LRU-K
   disktree/         the B+Tree on disk: nodepage pages reached through the pool, coarse lock or latch crabbing
+  heap/             heap file: slotted pages, stable RowIDs, forwarding slots, free space map
   latch/            lock striping, ordered locking, a cancellable mutex
   record/           typed values, the row format, schema evolution, order-preserving composite keys
   catalog/          tables, schema history, indexes, DDL checks, the catalog as bytes
