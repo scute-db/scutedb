@@ -27,7 +27,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("usage: scutedb-demo scan|update|race|crash|pages|header|encode|nulls|align|btree|range|delete|nodepage|pagestore|bufpool|latch|crabbing|record|heap|index")
+		fmt.Println("usage: scutedb-demo scan|update|race|crash|pages|header|encode|nulls|align|btree|range|delete|nodepage|pagestore|bufpool|latch|crabbing|record|heap|index|bitmap")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -71,6 +71,8 @@ func main() {
 		expHeap()
 	case "index":
 		expIndex()
+	case "bitmap":
+		expBitmap()
 	case "store-child":
 		storeChild(os.Args[2])
 	case "crash-child":

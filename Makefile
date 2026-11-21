@@ -68,6 +68,10 @@ fuzz:
 	go test ./internal/table/ -run=XXX -fuzz='^FuzzTableAgreesWithAMap$$' -fuzztime=30s
 	go test ./internal/db/ -run=XXX -fuzz='^FuzzCatalogChunksDecodeOnlyCanonicalInput$$' -fuzztime=30s
 	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenNeverPanicsOnADamagedFile$$' -fuzztime=30s
+	go test ./internal/bitmap/ -run=XXX -fuzz='^FuzzDecodeNeverPanicsAndAcceptsOnlyCanonicalBytes$$' -fuzztime=30s -fuzzminimizetime=5s
+	go test ./internal/bitmap/ -run=XXX -fuzz='^FuzzOperationsMatchAMapModel$$' -fuzztime=30s -fuzzminimizetime=5s
+	go test ./internal/table/ -run=XXX -fuzz='^FuzzMatchAgreesWithAFullScan$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenWithBitmapIndexesNeverPanics$$' -fuzztime=30s
 
 demo-nulls:
 	go run ./cmd/scutedb-demo nulls
@@ -107,3 +111,6 @@ demo-heap:
 
 demo-index:
 	go run ./cmd/scutedb-demo index
+
+demo-bitmap:
+	go run ./cmd/scutedb-demo bitmap

@@ -231,6 +231,10 @@ func snapshot(t testing.TB, w *world) image {
 	}
 	for _, ix := range tb.indexes {
 		var es []string
+		if ix.bits != nil {
+			im.entries = append(im.entries, bitEntries(ix))
+			continue
+		}
 		it := ix.tree.Scan(nil, nil)
 		for it.Next() {
 			es = append(es, fmt.Sprintf("%x=%v", it.Key(), it.RowID()))
@@ -301,4 +305,17 @@ func treeImage(t testing.TB, w *world, name string) map[core.PageID]string {
 		out[id] = string(n.Page)
 	}
 	return out
+}
+
+func bitEntries(ix *index) []string {
+	var es []string
+	for k, b := range ix.bits {
+		b.ForEach(func(v uint64) bool {
+			rid, _ := RowAt(v)
+			es = append(es, fmt.Sprintf("%x=%v", k, rid))
+			return true
+		})
+	}
+	sort.Strings(es)
+	return es
 }

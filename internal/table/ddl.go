@@ -80,6 +80,9 @@ func (t *Table) pages() ([]core.PageID, error) {
 		return nil, err
 	}
 	for _, ix := range t.indexes {
+		if ix.isBitmap() {
+			continue
+		}
 		ids, err := treePages(t.pool, ix.def.Root)
 		if err != nil {
 			return nil, err
@@ -119,6 +122,9 @@ func (t *Table) IndexPages(name string) ([]core.PageID, error) {
 	ix, err := t.find(name)
 	if err != nil {
 		return nil, err
+	}
+	if ix.isBitmap() {
+		return nil, nil
 	}
 	return treePages(t.pool, ix.def.Root)
 }
@@ -178,6 +184,7 @@ func (t *Table) Drop() error {
 	t.state = ErrDropped
 	for _, ix := range t.indexes {
 		ix.gone = true
+		ix.bits = nil
 	}
 	return t.release()
 }
@@ -198,17 +205,12 @@ func (t *Table) AddIndex(ctx *Ctx, ixd catalog.IndexDef) (catalog.IndexDef, erro
 	if err != nil {
 		return catalog.IndexDef{}, err
 	}
-	tree, root, err := newTree(t.pool)
-	if err != nil {
-		return catalog.IndexDef{}, err
-	}
-	ix.tree, ix.def.Root = tree, root
-	if err := t.backfill(ix); err != nil {
-		if ids, perr := treePages(t.pool, root); perr != nil {
-			err = errors.Join(err, perr)
-		} else {
-			err = errors.Join(err, freeAll(t.pool, ids))
+	if ix.isBitmap() {
+		ix.def.Root = 0
+		if err := t.backfill([]*index{ix}); err != nil {
+			return catalog.IndexDef{}, err
 		}
+	} else if err := t.addTree(ix); err != nil {
 		return catalog.IndexDef{}, err
 	}
 	t.attach(ix)
@@ -218,8 +220,27 @@ func (t *Table) AddIndex(ctx *Ctx, ixd catalog.IndexDef) (catalog.IndexDef, erro
 	return out, nil
 }
 
-func (t *Table) backfill(ix *index) error {
-	ixs := []*index{ix}
+func (t *Table) addTree(ix *index) error {
+	tree, root, err := newTree(t.pool)
+	if err != nil {
+		return err
+	}
+	ix.tree, ix.def.Root = tree, root
+	if err := t.backfill([]*index{ix}); err != nil {
+		if ids, perr := treePages(t.pool, root); perr != nil {
+			err = errors.Join(err, perr)
+		} else {
+			err = errors.Join(err, freeAll(t.pool, ids))
+		}
+		return err
+	}
+	return nil
+}
+
+func (t *Table) backfill(ixs []*index) error {
+	if len(ixs) == 0 {
+		return nil
+	}
 	it, err := t.heap.Scan()
 	if err != nil {
 		return err
@@ -230,12 +251,15 @@ func (t *Table) backfill(ix *index) error {
 		if err != nil {
 			return err
 		}
-		k, err := ix.key(vals)
+		keys, err := keysOf(ixs, vals)
 		if err != nil {
 			return err
 		}
-		if !k.null {
-			rid, found, err := ix.probe(k.prefix)
+		for i, ix := range ixs {
+			if !ix.def.Unique || keys[i].null {
+				continue
+			}
+			rid, found, err := ix.probe(keys[i].prefix)
 			if err != nil {
 				return err
 			}
@@ -244,7 +268,7 @@ func (t *Table) backfill(ix *index) error {
 				return fmt.Errorf("%w: rows %v and %v of table %q share a key of index %q", ErrDuplicate, rid, it.RowID(), t.def.Name, ix.def.Name)
 			}
 		}
-		if err := t.maintain(ixs, it.RowID(), nil, []ikey{k}); err != nil {
+		if err := t.maintain(ixs, it.RowID(), nil, keys); err != nil {
 			return err
 		}
 	}
@@ -271,6 +295,10 @@ func (t *Table) DropIndex(ctx *Ctx, name string) error {
 			t.def.Indexes = append(t.def.Indexes[:i:i], t.def.Indexes[i+1:]...)
 			break
 		}
+	}
+	if ix.isBitmap() {
+		ix.bits = nil
+		return nil
 	}
 	ids, err := treePages(t.pool, ix.def.Root)
 	if err != nil {

@@ -154,6 +154,9 @@ func distinctRoots(head core.PageID, defs []catalog.TableDef) error {
 			return err
 		}
 		for _, ix := range def.Indexes {
+			if ix.Kind == catalog.Bitmap {
+				continue
+			}
 			if err := claim(ix.Root, "the root of index "+ix.Name+" of "+def.Name); err != nil {
 				return err
 			}
