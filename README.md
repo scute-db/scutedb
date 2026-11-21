@@ -1508,9 +1508,16 @@ Under `-race` both gave **zero** race reports, because every byte was still
 touched under some latch. The stress tests caught them anyway: a page counter
 behind by one ("163 after 164 increments: an update was lost") and a leaf chain
 `Validate` rejected. A third plant, `pagestore.Allocate` without its mutex, is a
-plain data race: 33 reports. The detector also costs time: TIMING.
+plain data race: 33 reports. The detector also costs time: `bufpool`'s tests take 5.0 s
+plain and 45.4 s with `-race`, `disktree`'s 4.8 s and 58.5 s.
 
-**How strong are the tests?** COVERAGE. PLANTED. MUTANTS. FUZZ.
+**How strong are the tests?** Statement coverage is 99.9% for `bufpool`, 100% for
+`latch`, 97.3% for `disktree` and 98.3% for `pagestore`. Thirteen planted bugs were
+each caught. A review round then made one-line changes to the code (mutants): 37 that
+no test caught now have tests that catch them, and 24 more were shown to change
+nothing a caller can see. The mini-transaction fuzzer, which checks random
+`Fetch`/`WLatch`/`Commit`/`Abort` scripts against a model, ran 60,212 scripts in 30 s
+with no failure.
 
 **Known limits**, each deliberate:
 
