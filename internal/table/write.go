@@ -1,0 +1,383 @@
+package table
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/scute-db/scutedb/internal/bufpool"
+	"github.com/scute-db/scutedb/internal/core"
+	"github.com/scute-db/scutedb/internal/heap"
+	"github.com/scute-db/scutedb/internal/record"
+)
+
+type ikey struct {
+	prefix []byte
+	null   bool
+}
+
+func (ix *index) encode(vals []record.Value) (ikey, error) {
+	b, err := record.EncodeKey(ix.types, vals)
+	if err != nil {
+		return ikey{}, fmt.Errorf("%w: index %q: %w", ErrBadKey, ix.def.Name, err)
+	}
+	if len(b) > MaxKeySize {
+		return ikey{}, fmt.Errorf("%w: index %q needs %d bytes, at most %d fit", ErrKeyTooLarge, ix.def.Name, len(b), MaxKeySize)
+	}
+	k := ikey{prefix: b}
+	for _, v := range vals {
+		if v.IsNull() {
+			k.null = true
+		}
+	}
+	return k, nil
+}
+
+func (ix *index) key(row []record.Value) (ikey, error) {
+	sub := make([]record.Value, len(ix.pos))
+	for i, p := range ix.pos {
+		sub[i] = row[p]
+	}
+	return ix.encode(sub)
+}
+
+func keysOf(ixs []*index, row []record.Value) ([]ikey, error) {
+	out := make([]ikey, len(ixs))
+	for i, ix := range ixs {
+		k, err := ix.key(row)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = k
+	}
+	return out, nil
+}
+
+func entry(prefix []byte, rid core.RowID) []byte {
+	b := make([]byte, len(prefix)+RowIDSize)
+	copy(b, prefix)
+	binary.BigEndian.PutUint32(b[len(prefix):], uint32(rid.Page))
+	binary.BigEndian.PutUint16(b[len(prefix)+4:], rid.Slot)
+	return b
+}
+
+func splitEntry(key []byte, rid core.RowID) ([]byte, error) {
+	if len(key) <= RowIDSize {
+		return nil, fmt.Errorf("%w: index entry of %d bytes has no room for a key and a RowID", ErrInconsistent, len(key))
+	}
+	n := len(key) - RowIDSize
+	got := core.RowID{Page: core.PageID(binary.BigEndian.Uint32(key[n:])), Slot: binary.BigEndian.Uint16(key[n+4:])}
+	if got != rid {
+		return nil, fmt.Errorf("%w: index entry ends in RowID %v but stores %v", ErrInconsistent, got, rid)
+	}
+	return key[:n], nil
+}
+
+func successor(prefix []byte) []byte {
+	s := append([]byte(nil), prefix...)
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] != 0xFF {
+			s[i]++
+			return s[:i+1]
+		}
+	}
+	return nil
+}
+
+func (ix *index) probe(prefix []byte) (core.RowID, bool, error) {
+	it := ix.tree.Scan(prefix, successor(prefix))
+	defer it.Close()
+	for it.Next() {
+		k := it.Key()
+		if !bytes.HasPrefix(k, prefix) {
+			break
+		}
+		if len(k) != len(prefix)+RowIDSize {
+			return core.RowID{}, false, fmt.Errorf("%w: index %q entry of %d bytes under a %d-byte key", ErrInconsistent, ix.def.Name, len(k), len(prefix))
+		}
+		return it.RowID(), true, nil
+	}
+	return core.RowID{}, false, it.Err()
+}
+
+func (t *Table) unique(keys, old []ikey) error {
+	for i, ix := range t.indexes {
+		k := keys[i]
+		if !ix.def.Unique || k.null {
+			continue
+		}
+		if old != nil && bytes.Equal(old[i].prefix, k.prefix) {
+			continue
+		}
+		rid, found, err := ix.probe(k.prefix)
+		if err != nil {
+			return err
+		}
+		if found {
+			t.stats.dups.Add(1)
+			return fmt.Errorf("%w: index %q of table %q already holds that key for row %v", ErrDuplicate, ix.def.Name, t.def.Name, rid)
+		}
+	}
+	return nil
+}
+
+func entryAt(keys []ikey, i int, rid core.RowID) []byte {
+	if keys == nil {
+		return nil
+	}
+	return entry(keys[i].prefix, rid)
+}
+
+func (t *Table) maintain(ixs []*index, rid core.RowID, old, new []ikey) error {
+	var done []int
+	for i, ix := range ixs {
+		o, n := entryAt(old, i, rid), entryAt(new, i, rid)
+		if bytes.Equal(o, n) {
+			continue
+		}
+		applied, err := t.swap(ix, rid, o, n)
+		if applied {
+			done = append(done, i)
+		}
+		if err != nil {
+			errs := []error{err}
+			for j := len(done) - 1; j >= 0; j-- {
+				k := done[j]
+				_, uerr := t.swap(ixs[k], rid, entryAt(new, k, rid), entryAt(old, k, rid))
+				errs = append(errs, uerr)
+			}
+			return errors.Join(errs...)
+		}
+	}
+	return nil
+}
+
+func (t *Table) step(stage string) error {
+	if t.fault == nil {
+		return nil
+	}
+	return t.fault(stage)
+}
+
+func (t *Table) run(stage string, pages *atomic.Uint64, work func(m *bufpool.MTR) error) (bool, error) {
+	if err := t.step(stage); err != nil {
+		return false, err
+	}
+	m := t.pool.Begin()
+	if err := work(m); err != nil {
+		return false, abort(m, err)
+	}
+	pages.Add(uint64(len(m.Modified())))
+	return true, m.Commit()
+}
+
+func (t *Table) swap(ix *index, rid core.RowID, old, new []byte) (bool, error) {
+	return t.run("index "+ix.def.Name, &t.stats.indexPages, func(m *bufpool.MTR) error {
+		if old != nil {
+			found, err := ix.tree.DeleteMTR(m, old)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return fmt.Errorf("%w: index %q has no entry for row %v", ErrInconsistent, ix.def.Name, rid)
+			}
+		}
+		if new != nil {
+			return ix.tree.PutMTR(m, new, rid)
+		}
+		return nil
+	})
+}
+
+func (t *Table) prepare(vals []record.Value) ([]byte, []ikey, error) {
+	rec, err := record.Encode(t.def.Current(), vals)
+	if err != nil {
+		return nil, nil, fmt.Errorf("scutedb/table: row for %q: %w", t.def.Name, err)
+	}
+	if len(rec) > heap.MaxRecordSize {
+		return nil, nil, fmt.Errorf("scutedb/table: row for %q: %w: %d bytes, at most %d", t.def.Name, heap.ErrRecordTooLarge, len(rec), heap.MaxRecordSize)
+	}
+	keys, err := keysOf(t.indexes, vals)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rec, keys, nil
+}
+
+func (t *Table) heapInsert(rec []byte) (core.RowID, bool, error) {
+	var rid core.RowID
+	applied, err := t.run("heap insert", &t.stats.heapPages, func(m *bufpool.MTR) error {
+		var err error
+		rid, err = t.heap.InsertMTR(m, rec)
+		return err
+	})
+	return rid, applied, err
+}
+
+func (t *Table) heapUpdate(rid core.RowID, rec []byte) (bool, error) {
+	return t.run("heap update", &t.stats.heapPages, func(m *bufpool.MTR) error {
+		_, err := t.heap.UpdateMTR(m, rid, rec)
+		return err
+	})
+}
+
+func (t *Table) heapDelete(rid core.RowID) (bool, error) {
+	return t.run("heap delete", &t.stats.heapPages, func(m *bufpool.MTR) error {
+		return t.heap.DeleteMTR(m, rid)
+	})
+}
+
+func (t *Table) heapReclaim(rid core.RowID) (bool, error) {
+	return t.run("heap reclaim", &t.stats.heapPages, func(m *bufpool.MTR) error {
+		return t.heap.ReclaimMTR(m, rid)
+	})
+}
+
+func (t *Table) heapRemove(rid core.RowID) error {
+	applied, err := t.heapDelete(rid)
+	if !applied {
+		return err
+	}
+	_, rerr := t.heapReclaim(rid)
+	return errors.Join(err, rerr)
+}
+
+func (t *Table) heapRestore(rid core.RowID, rec []byte) error {
+	_, err := t.heapUpdate(rid, rec)
+	return err
+}
+
+func (t *Table) Insert(ctx *Ctx, vals []record.Value) (core.RowID, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.usable(); err != nil {
+		return core.RowID{}, err
+	}
+	rec, keys, err := t.prepare(vals)
+	if err != nil {
+		return core.RowID{}, err
+	}
+	if err := t.unique(keys, nil); err != nil {
+		return core.RowID{}, err
+	}
+	rid, applied, err := t.heapInsert(rec)
+	if err != nil {
+		if applied {
+			err = errors.Join(err, t.heapRemove(rid))
+		}
+		return core.RowID{}, err
+	}
+	if err := t.maintain(t.indexes, rid, nil, keys); err != nil {
+		return core.RowID{}, errors.Join(err, t.heapRemove(rid))
+	}
+	t.stats.inserts.Add(1)
+	return rid, nil
+}
+
+func (t *Table) locate(pk []record.Value) (core.RowID, []byte, []record.Value, error) {
+	p := t.primary()
+	k, err := p.encode(pk)
+	if err != nil {
+		return core.RowID{}, nil, nil, err
+	}
+	if k.null {
+		return core.RowID{}, nil, nil, ErrNotFound
+	}
+	return t.fetch(p, k.prefix)
+}
+
+func (t *Table) fetch(ix *index, prefix []byte) (core.RowID, []byte, []record.Value, error) {
+	rid, found, err := ix.probe(prefix)
+	if err != nil {
+		return core.RowID{}, nil, nil, err
+	}
+	if !found {
+		return core.RowID{}, nil, nil, ErrNotFound
+	}
+	rec, err := t.heap.Read(rid)
+	if errors.Is(err, heap.ErrNoRow) {
+		return core.RowID{}, nil, nil, fmt.Errorf("%w: index %q points at row %v, which is not live", ErrInconsistent, ix.def.Name, rid)
+	}
+	if err != nil {
+		return core.RowID{}, nil, nil, err
+	}
+	vals, err := t.decode(rec)
+	if err != nil {
+		return core.RowID{}, nil, nil, err
+	}
+	k, err := ix.key(vals)
+	if err != nil {
+		return core.RowID{}, nil, nil, err
+	}
+	if !bytes.Equal(k.prefix, prefix) {
+		return core.RowID{}, nil, nil, fmt.Errorf("%w: index %q points at row %v, whose key differs", ErrInconsistent, ix.def.Name, rid)
+	}
+	return rid, rec, vals, nil
+}
+
+func (t *Table) Update(ctx *Ctx, pk []record.Value, vals []record.Value) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.usable(); err != nil {
+		return err
+	}
+	rid, oldRec, oldVals, err := t.locate(pk)
+	if err != nil {
+		return err
+	}
+	rec, keys, err := t.prepare(vals)
+	if err != nil {
+		return err
+	}
+	old, err := keysOf(t.indexes, oldVals)
+	if err != nil {
+		return err
+	}
+	if err := t.unique(keys, old); err != nil {
+		return err
+	}
+	if applied, err := t.heapUpdate(rid, rec); err != nil {
+		if applied {
+			err = errors.Join(err, t.heapRestore(rid, oldRec))
+		}
+		return err
+	}
+	if err := t.maintain(t.indexes, rid, old, keys); err != nil {
+		return errors.Join(err, t.heapRestore(rid, oldRec))
+	}
+	t.stats.updates.Add(1)
+	return nil
+}
+
+func (t *Table) Delete(ctx *Ctx, pk []record.Value) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.usable(); err != nil {
+		return err
+	}
+	rid, _, oldVals, err := t.locate(pk)
+	if err != nil {
+		return err
+	}
+	old, err := keysOf(t.indexes, oldVals)
+	if err != nil {
+		return err
+	}
+	if err := t.maintain(t.indexes, rid, old, nil); err != nil {
+		return err
+	}
+	applied, err := t.heapDelete(rid)
+	if !applied {
+		return errors.Join(err, t.maintain(t.indexes, rid, nil, old))
+	}
+	t.stats.deletes.Add(1)
+	if err != nil {
+		err = fmt.Errorf("scutedb/table: row %v is deleted, but writing its page failed: %w", rid, err)
+	}
+	if _, rerr := t.heapReclaim(rid); rerr != nil {
+		err = errors.Join(err, fmt.Errorf("scutedb/table: row %v is deleted but its slot was not reclaimed: %w", rid, rerr))
+	}
+	return err
+}

@@ -7,8 +7,9 @@ made of plates; a database file is made of pages.
 
 
 **Status:** Phases 0, A and B complete. Phase C is under way: rows have types and a
-byte format that survives schema changes, a catalog describes every table, and a
-heap file stores rows in slotted pages under RowIDs that never change.
+byte format that survives schema changes, a catalog describes every table, a
+heap file stores rows under RowIDs that never change, and tables keep unique
+B+Tree indexes in step with their rows inside one database file.
 
 ---
 
@@ -27,6 +28,7 @@ make demo-latch            # a deadlock caught and released, lock order, lock st
 make demo-crabbing         # coarse lock vs latch crabbing at 1/2/4/8 goroutines
 make demo-record           # a row byte by byte, an old row under a new schema, keys that sort as bytes
 make demo-heap             # a slotted page in hex, a tombstone vs a free slot, a moved row, the FSM rebuilt
+make demo-index            # point lookup by a unique index vs a full scan over 100,000 rows
 ```
 
 ---
@@ -2052,6 +2054,187 @@ now makes a named test fail.
 
 Run it: `make demo-heap`.
 
+### `0x10` Unique indexes over real data
+
+`0x0F` gave rows a home (the heap); `0x0D` gave us a B+Tree many goroutines can share.
+This step joins them. A **table** is one heap plus one or more **indexes**: disk B+Trees
+that map a key to a row's address. A **database** is one file holding every table and a
+**catalog**, the list of tables and where each one lives. New packages: `internal/table`
+and `internal/db`.
+
+In short: an index entry is the key's bytes followed by the row's 6-byte RowID; a unique
+index refuses a key, before anything is written, if any entry starts with it; one
+function keeps every index in step with the heap; the catalog is a set of ordinary heap
+rows behind a head page that never moves.
+
+**An index entry, byte by byte** (rule C7). The key is `record.EncodeKey` of the index
+columns (`0x0E`) with the RowID (page, then slot, big-endian) glued on the end; the
+tree's value is the same RowID. From `make demo-index`, the `by_email` entry of
+`bo@x.io` at RowID {2 1}:
+
+```
+01 | 62 6f 40 78 2e 69 6f | 00 00    | 00 00 00 02 00 01
+^    b  o  @  x  .  i  o    end of     page 2      slot 1
+present (00 = NULL)         the text
+```
+
+Why the RowID? Two rows may share a key value: two NULL phones now, two versions of one
+row under MVCC (`0x19`, where old versions stay for old readers). Each gets its own entry,
+and equal keys sort by RowID. Postgres 12+ does the same with the heap address.
+
+**Uniqueness by a prefix probe.** Let P = `EncodeKey(values)`. The probe scans from P to
+the first key after every key that starts with P (drop P's trailing `ff` bytes, add one
+to the last byte) and stops at the first entry that does not start with P. Any entry
+means "duplicate". A longer value cannot fool it: the encoding is *prefix-free* (`"ab"`
+ends `00 00`, `"ab\x00"` ends `00 ff 00 00`), so an entry that starts with P holds exactly
+P's values. A test checks `"ab"`, `"abc"`, `"ab\x00"`, `""` and the int64 extremes.
+
+**NULLs never collide** (the SQL rule): if any key column is NULL, there is no probe. In
+the demo two rows have phone NULL; both have entries (`00` + RowID), and a lookup of
+`phone = NULL` finds nothing. Floats keep `0x0E`'s key rules: `-0` equals `0` and NaN
+equals NaN, so a unique index refuses the second of each pair.
+
+**Insert: check everything, then write.**
+
+```
+1. encode the row and every index key (over 994 bytes = 1000 - 6: refused)
+2. probe every unique index                  -> ErrDuplicate, nothing written
+3. heap insert                               one mini-transaction (MTR, 0x0C)
+4. for each index: put key ++ RowID          one MTR each
+```
+
+A test copies every page of the heap and of three unique indexes, tries inserts that
+collide on the first, the second and the third, and finds every page byte-for-byte the
+same, the same entries, and no page allocated.
+
+**One function keeps the indexes in step** (rule C8): `maintain(indexes, rid, old keys,
+new keys)`. Insert is (none, new); delete is (old, none); update is (old, new) and skips
+each index whose key did not change; `CreateIndex` fills a new index with (none, new) per
+row. If a step fails, the same code runs backwards over the steps already done, and the
+heap change is undone. Updates never move a RowID (rule C6), so an update of non-key
+columns leaves every index page byte-identical, even when the row grows to 3,000 bytes
+and the heap moves it to another page. **Delete** removes the entries, then marks the
+slot deleted (a *tombstone*) and frees it at once, as there are no transactions yet.
+
+**Reading.** `Get(pk)`, `GetBy(index, key)`, `Scan()` (heap order) and `IndexScan(index,
+from, to)` over `[from, to)`; a shorter tuple bounds by prefix: from `("ann")` includes
+every `("ann", ...)`, to `("ann")` excludes them all. Each `Next` takes the table's read
+lock, reads one entry (refilling at most one leaf), reads the row, checks the row's key
+still equals the entry's (else skips it), and lets go: nothing is held between calls
+(rule C3), and the scan resumes strictly after its last entry. A scan is not a snapshot:
+in a test making 3 random changes after every `Next`, 129 of 1,500 rows came back twice,
+because an update moved their key ahead of the scan (the *Halloween problem*).
+
+**Locks.** Each table has a reader/writer mutex: readers share, a writer is alone. Order
+(rule C4): db mutex, table mutexes (by id), tree, heap mutex, heap page latches, pool. A
+writer does the heap step and each index step one after another, never two at once, so
+it never enters a tree while holding a heap latch. Trees are `Coarse` (`0x0C`: one
+reader/writer lock per tree, which a writer's MTR keeps until it commits). Every mutator
+takes a `*table.Ctx`; nil means autocommit now, and it will carry the transaction later.
+Pool sizing as in `0x0D`: a writer pins at most 2h + 2 frames (an index change deletes
+and puts in one MTR), a reader 2.
+
+**The checker** (rule C8) proves: every live heap row has exactly its entry in every
+index; every entry points at a live row whose key columns equal the entry's key; no two
+rows share a non-NULL unique key. It speaks only of (key, RowID) pairs, so under MVCC it
+still holds with "live row" read as "a visible version of the row".
+
+**The database file.**
+
+```
+page 0   pagestore meta: root = 1, set once at Create (rule C1)
+page 1   catalog heap head, an ordinary heap page; each row is
+         [seq u32][count u32][total u32][crc32c u32][up to 4,014 catalog bytes]
+others   more catalog pages, table heaps, index trees: all found from the catalog
+```
+
+On open the rows must agree on count, size and checksum, with each piece there once. The
+head never moves: a test grows the catalog to 12,854 bytes (24 tables, 4 rows), shrinks
+it to 549 (1 row), reopens, and the head is page 1 throughout. SQLite keeps its
+`sqlite_schema` table on page 1 the same way; Postgres keeps its catalog in heap tables.
+
+**DDL** (`CreateTable`, `DropTable`, `CreateIndex`, `DropIndex`) is not transactional
+here: run it when nothing else is in flight. Each one changes the catalog in memory,
+builds or drops pages, rewrites the catalog rows, then checkpoints. On failure the
+catalog is decoded again from the last stored bytes, which are written back
+(`ErrBroken` if that fails too); if only the checkpoint fails, the change stands and the
+error is `ErrNotDurable`. Dropping is the only place pages are freed (rule C2).
+`Checkpoint` takes every table's write lock, flushes the pool, then checkpoints the
+store. `Check` adds **page accounting**: every allocated page has exactly one owner.
+
+**Write amplification** is how many pages one insert changes or writes. Demo, 20,000
+inserts, keys in scrambled order; "changes" are the pages in the insert's MTRs, which is
+what the log will record from `0x14`:
+
+```
+secondary   page changes per insert      pages written per insert
+indexes     heap   indexes   total       write-through   write-back, 64 frames
+0           1.03   1.02      2.05        2.05            0.040
+1           1.03   2.05      3.08        3.08            0.697
+2           1.03   3.08      4.10        4.10            1.788
+3           1.03   4.10      5.13        5.13            2.748
+```
+
+Each table always has its primary key index, so "0" is one tree. Every index adds one
+changed page per insert; write-back hides it only while the hot pages fit in the pool.
+
+**Point lookup, unique index vs full scan**, 100,000 rows, best of 3 runs. The table
+has 5,479 pages: 2,703 heap, 1,248 primary index, 1,528 `by_email`. A heap scan reads
+each heap page twice (once for its rows, once more to see rows added since), so 5,406.
+
+```
+pool          by index                          full scan                          ratio
+8192 frames   1.1 us, 4 page fetches            15,151 us, 5,406 page fetches      13,381x
+256 frames    10.6 us, 11,337 misses in 6,000   27,490 us, 40,541 misses in 15     2,584x
+```
+
+`go test -bench` agrees: 1,698 ns per index lookup, 17.3 ms per scan (Apple M1 Pro,
+shared with other jobs, load average about 11).
+
+**How others do it.** Postgres checks in `_bt_check_unique`: it finds the equal keys and
+asks whether their heap rows are still live; NULLs are distinct unless the index says
+`NULLS NOT DISTINCT` (version 15). InnoDB secondary indexes store the primary key, not
+an address, and check uniqueness under row locks. SQLite's unique index is a B-tree of
+(columns, rowid).
+
+**How strong are the tests?** `table`: 82 tests, 98.1% coverage; `db`: 19 tests,
+94.1%. A model test runs 3 seeds x 700 random inserts, updates,
+deletes and duplicates against a Go map through a 16-frame pool (300,896 evictions,
+trees up to height 4), checker after every step; another mixes DDL, rows and 15 reopens.
+Every table write is cut short at each disk call and each step, every DDL at each disk
+call: each leaves the before or after state, and a reopen matches. Fuzzing, 60 s each:
+329,551 operation scripts, 4,842,615 catalog chunk sets, 3,988 damaged files, no
+failure. 20 planted bugs were all caught, among them: a probe after the heap write, an
+entry without its RowID, a rollback that skips earlier indexes, a scan that keeps its
+lock or skips the recheck, chunks joined out of order, a checkpoint without a flush.
+
+**What review found.** Three independent checkers had to reproduce each claimed bug.
+Two were confirmed. **The problem:** in a write-through pool, a page write that failed
+inside a mini-transaction's commit was treated as "the change never happened", though
+the change was already in memory, so a failed insert could leave a heap row with no
+index entry. **The fix:** the table now treats such a failure as "the change happened",
+and undoes it the normal way. **The problem:** `Check` counted each table's pages one
+table at a time, so a page added to an already counted table looked like it had no
+owner, and a healthy database was called corrupt. **The fix:** `Check` holds every
+table still, in id order, for the whole check. Seven new tests fail on the old code and
+pass now.
+
+**Known limits**, each deliberate:
+
+- Consistent after a crash only if a clean `Checkpoint` or `Close` came last (rule
+  C10). Nothing is logged until `0x14`.
+- No transactions: a failed write is undone by hand; if the undo fails too, the error
+  says so and `Check` shows the damage.
+- Only unique B-tree indexes; non-unique and bitmap ones come in `0x11`.
+- One writer per table at a time; `CreateIndex` holds the write lock while it fills.
+- Scans are not snapshots (above).
+- Every DDL rewrites the whole catalog; catalog pages are never freed.
+- A page whose free fails is tried again at once and at `Close`; if both fail, it stays
+  allocated and `Check` reports it after a reopen.
+- Keys are at most 994 bytes.
+
+Run it: `make demo-index`.
+
 ---
 
 ## Layout
@@ -2077,6 +2260,8 @@ internal/
   latch/            lock striping, ordered locking, a cancellable mutex
   record/           typed values, the row format, schema evolution, order-preserving composite keys
   catalog/          tables, schema history, indexes, DDL checks, the catalog as bytes
+  table/            a table: heap + unique B-tree indexes (key ++ RowID), one maintain path, the consistency checker
+  db/               a database file: catalog rows behind a fixed head page, DDL, checkpoint, page accounting
 ```
 
 ## Conventions
