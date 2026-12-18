@@ -42,6 +42,7 @@ type Ctx struct{}
 
 type Row struct {
 	ID     core.RowID
+	Header heap.TupleHeader
 	Values []record.Value
 }
 

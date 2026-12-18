@@ -8,7 +8,6 @@ import (
 	"github.com/scute-db/scutedb/internal/disktree"
 	"github.com/scute-db/scutedb/internal/heap"
 	"github.com/scute-db/scutedb/internal/record"
-	"github.com/scute-db/scutedb/internal/storage"
 )
 
 func (t *Table) Get(ctx *Ctx, pk []record.Value) (Row, error) {
@@ -17,11 +16,11 @@ func (t *Table) Get(ctx *Ctx, pk []record.Value) (Row, error) {
 	if err := t.usable(); err != nil {
 		return Row{}, err
 	}
-	rid, _, vals, err := t.locate(pk)
+	f, err := t.locate(pk)
 	if err != nil {
 		return Row{}, err
 	}
-	return Row{ID: rid, Values: vals}, nil
+	return f.row(), nil
 }
 
 func (t *Table) GetBy(ctx *Ctx, name string, key []record.Value) (Row, error) {
@@ -44,18 +43,18 @@ func (t *Table) GetBy(ctx *Ctx, name string, key []record.Value) (Row, error) {
 	if k.null {
 		return Row{}, ErrNotFound
 	}
-	rid, _, vals, err := t.fetch(ix, k.prefix)
+	f, err := t.fetch(ix, k.prefix)
 	if err != nil {
 		return Row{}, err
 	}
-	return Row{ID: rid, Values: vals}, nil
+	return f.row(), nil
 }
 
 type Iterator struct {
 	t    *Table
 	ix   *index
 	tree *disktree.Iterator
-	heap storage.Iterator
+	heap *heap.Iterator
 	bits *bitScan
 	sel  *selection
 	row  Row
@@ -70,7 +69,7 @@ func (t *Table) Scan(ctx *Ctx) (*Iterator, error) {
 	if err := t.usable(); err != nil {
 		return nil, err
 	}
-	hi, err := t.heap.Scan()
+	hi, err := t.heap.ScanTuples()
 	if err != nil {
 		return nil, err
 	}
@@ -110,6 +109,19 @@ func (t *Table) IndexScan(ctx *Ctx, name string, from, to []record.Value) (*Iter
 		return nil, err
 	}
 	return t.scanIndex(ix, lo, hi, false), nil
+}
+
+func (t *Table) ScanRange(ctx *Ctx, name string, lo, hi []byte) (*Iterator, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.usable(); err != nil {
+		return nil, err
+	}
+	ix, err := t.find(name)
+	if err != nil {
+		return nil, err
+	}
+	return t.scanIndex(ix, append([]byte(nil), lo...), append([]byte(nil), hi...), false), nil
 }
 
 func (t *Table) scanIndex(ix *index, lo, hi []byte, exact bool) *Iterator {
@@ -170,7 +182,7 @@ func (it *Iterator) Next() bool {
 	if err != nil {
 		return it.fail(err)
 	}
-	it.row = Row{ID: it.heap.RowID(), Values: vals}
+	it.row = Row{ID: it.heap.RowID(), Header: it.heap.Header(), Values: vals}
 	return true
 }
 
@@ -184,7 +196,7 @@ func (it *Iterator) nextEntry() bool {
 		if err != nil {
 			return it.fail(err)
 		}
-		rec, err := it.t.heap.Read(rid)
+		hdr, rec, err := it.t.heap.ReadTuple(rid)
 		if errors.Is(err, heap.ErrNoRow) {
 			continue
 		}
@@ -202,7 +214,7 @@ func (it *Iterator) nextEntry() bool {
 		if !bytes.Equal(k.prefix, prefix) {
 			continue
 		}
-		it.row, it.key = Row{ID: rid, Values: vals}, key
+		it.row, it.key = Row{ID: rid, Header: hdr, Values: vals}, key
 		return true
 	}
 	return it.fail(it.tree.Err())
@@ -211,6 +223,17 @@ func (it *Iterator) nextEntry() bool {
 func (it *Iterator) Row() Row    { return it.row }
 func (it *Iterator) Key() []byte { return it.key }
 func (it *Iterator) Err() error  { return it.err }
+
+func (it *Iterator) Buffered() int {
+	switch {
+	case it.tree != nil:
+		return it.tree.Buffered()
+	case it.heap != nil:
+		return it.heap.Buffered()
+	}
+	return 0
+}
+
 func (it *Iterator) Close() error {
 	it.done = true
 	it.row, it.key = Row{}, nil

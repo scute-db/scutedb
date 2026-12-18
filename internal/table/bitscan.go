@@ -75,7 +75,7 @@ func (it *Iterator) nextBit() bool {
 		if err != nil {
 			return it.fail(err)
 		}
-		rec, err := it.t.heap.Read(rid)
+		hdr, rec, err := it.t.heap.ReadTuple(rid)
 		if errors.Is(err, heap.ErrNoRow) {
 			continue
 		}
@@ -93,7 +93,7 @@ func (it *Iterator) nextBit() bool {
 		if !bytes.Equal(k.prefix, []byte(s.cur)) {
 			continue
 		}
-		it.row, it.key = Row{ID: rid, Values: vals}, entry(k.prefix, rid)
+		it.row, it.key = Row{ID: rid, Header: hdr, Values: vals}, entry(k.prefix, rid)
 		return true
 	}
 }

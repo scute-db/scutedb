@@ -276,7 +276,7 @@ func (it *Iterator) nextSelected() bool {
 		if err != nil {
 			return it.fail(err)
 		}
-		rec, err := it.t.heap.Read(rid)
+		hdr, rec, err := it.t.heap.ReadTuple(rid)
 		if errors.Is(err, heap.ErrNoRow) {
 			continue
 		}
@@ -292,7 +292,7 @@ func (it *Iterator) nextSelected() bool {
 			return it.fail(err)
 		}
 		if match {
-			it.row, it.key = Row{ID: rid, Values: vals}, nil
+			it.row, it.key = Row{ID: rid, Header: hdr, Values: vals}, nil
 			return true
 		}
 	}
