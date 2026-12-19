@@ -12,6 +12,22 @@ non-unique and bitmap indexes kept in step with the rows, and a small query
 layer (operators, a planner, Explain) behind a transaction-shaped API.
 Phase D (durability and transactions) is next.
 
+**The layers today**, top to bottom. Each layer is built on the ones below it:
+
+```
+transactions    tx := db.Begin(); tx.Insert / Get / Select / Update / Delete    internal/db
+queries         conditions -> planner -> operators, one row at a time           internal/exec
+tables          rows and every index changed together, or not at all            internal/table
+rows | indexes  heap file of rows | B+Tree on disk, bitmaps in memory           internal/heap, record | disktree, bitmap
+buffer pool     a few pages kept in memory, latches, all-or-nothing changes     internal/bufpool, latch
+page store      one file, a free list, checkpoints                              internal/pagestore
+pages           4,096 bytes each, read and written whole                        internal/page, fileio
+```
+
+What it does not do yet: survive a crash between two checkpoints, undo a
+failed change, or keep two transactions out of each other's way. Those are
+Phase D.
+
 ---
 
 ## Quick start
@@ -44,7 +60,7 @@ make demo-query            # Explain plans, index vs seq scan, a million-row str
 | **A** | Bytes & the B+Tree | **done** |
 | **B** | Persistence — storage manager, buffer pool, locking | **done** |
 | **C** | A real data store — schema, rows, indexes | **done** |
-| D | Transactions — WAL, recovery, 2PL, MVCC | |
+| D | Transactions — WAL, recovery, 2PL, MVCC | next |
 | E | Beyond — LSM engine, Raft, server, query planner | |
 
 ---
@@ -665,11 +681,11 @@ replaces those pointers with page IDs, and the tree starts living on disk.
 Deliberate, each one is a later step:
 
 - ~~`Page.Append` writes items with no separator~~ → fixed in `0x03`
-- The B+Tree is pointers in memory and nothing persists → `0x09` (nodes become pages)
-- No way to find item *n* without walking items 1..*n-1* → `0x0F` (slot directory)
+- ~~The B+Tree is pointers in memory and nothing persists~~ → fixed in `0x09` and `0x0B` (nodes are pages, the tree lives on disk)
+- ~~No way to find item *n* without walking items 1..*n-1*~~ → fixed in `0x0F` (slot directory)
 - ~~`File.Allocate` never reuses a freed page~~ → fixed in `0x0A` (free list)
 - The reserved header bytes hold no checksum → `0x13`
-- Nothing is thread-safe → `0x0C`
+- ~~Nothing is thread-safe~~ → fixed in `0x0C` and `0x0D`
 
 ---
 
@@ -1729,6 +1745,36 @@ or misplaces its last leaf; a split plan that climbs past its path and panics.
 
 Run it: `make demo-crabbing`.
 
+### Phase B in one paragraph
+
+Five steps moved the tree from memory onto disk and made it safe to share.
+`nodepage` gives a tree node a byte layout that fits one 4 KB page. `pagestore`
+owns the file: page 0 says where the root is, freed pages go on a free list,
+and a checkpoint is the moment everything is forced onto the disk. `bufpool`
+keeps a few pages in memory so the tree does not go to the file for every
+read, and picks which page to throw out when it is full. `0x0C` makes the pool
+and the tree safe for many goroutines: a latch (a short lock) on every page,
+one agreed lock order, and mini-transactions that change several pages all or
+nothing. `0x0D` adds latch crabbing, where each operation latches only the
+pages it walks through.
+
+**In short:** the index now lives in a file, survives a restart, and can be
+used by many goroutines at once.
+
+What is still missing: the tree stores plain bytes. Nothing says what a row
+is, what its columns are, or which tables exist. Phase C adds that.
+
+### Known gaps at the end of Phase B
+
+Deliberate, each one is a later step:
+
+- ~~The tree stores bytes; nothing knows what a row or a table is~~ → fixed in `0x0E` (rows, schema, catalog)
+- ~~Rows have no home on disk and no address~~ → fixed in `0x0F` (heap file, RowIDs)
+- ~~Nothing ties an index to the rows it points at~~ → fixed in `0x10` (tables)
+- The file is only whole after a clean checkpoint or close → `0x14` (write-ahead log)
+- A torn page is not detected: the header holds no checksum → `0x13`
+- Latch crabbing loses from 4 goroutines on, because every page fetch still takes the pool's one lock → not planned yet
+
 ---
 
 ## Phase C — A real data store
@@ -2698,6 +2744,40 @@ go test ./internal/exec/   # 77 tests, 97.9% of statements
 - No isolation yet. A table scan keeps one page of rows, so it can return a
   row that was deleted after that page was read. Isolation arrives with
   `0x17` to `0x1A`.
+
+### Phase C in one paragraph
+
+Five steps turned an index over bytes into a small data store. `record` gives
+a row a byte format with types, NULLs and a schema version, so a column can be
+added or dropped without rewriting old rows; `catalog` is the list of tables.
+`heap` stores rows in pages under an address (a RowID) that never changes,
+even when the row grows and has to move. `table` ties the heap to its indexes:
+every change to a row and to all of its indexes goes through one function, and
+a duplicate key is refused before anything is written. `db` puts tables, their
+indexes and the catalog into one file that can be opened again. `0x11` adds
+indexes for values that repeat: value lists in a B+Tree, and bitmap indexes
+that answer several conditions at once. `exec` lets a caller say what they
+want: a planner picks a route, and small operators pass rows up one at a time.
+
+**In short:** you can create a table, add indexes, insert rows, ask for rows
+by condition, and update or delete them, and every index stays in step.
+
+What is still missing is the part that makes it safe to trust with data: a
+crash between two checkpoints can lose or tear changes, a failed statement
+cannot be undone, and two transactions can see each other's half-done work.
+Phase D adds the write-ahead log, undo, recovery, locking and versions.
+
+### Known gaps at the end of Phase C
+
+Deliberate, each one is a later step:
+
+- A torn page is not detected → `0x13` (page checksums)
+- A crash between two checkpoints can lose changes → `0x14` (write-ahead log)
+- `Commit` only marks the handle finished, `Abort` is not supported, and a failed multi-row statement keeps the rows it already changed → `0x15` (undo)
+- Nothing repairs half-done work after a crash → `0x16` (recovery)
+- No isolation between transactions → `0x17` to `0x1A` (anomalies, locking, MVCC, isolation levels)
+- Bitmap indexes live in memory and are rebuilt when the database opens → a deliberate trade-off
+- The planner has no statistics, conditions are AND only, and there is no SQL text → Phase E (query planner, server)
 
 ---
 
