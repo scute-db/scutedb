@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"reflect"
 	"sort"
 	"testing"
@@ -40,6 +41,30 @@ type oracleImage struct {
 
 func oracleU32(b []byte, at int) uint32 { return binary.BigEndian.Uint32(b[at : at+4]) }
 
+var oracleCastagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+func oracleSum(p []byte) uint32 {
+	c := crc32.Update(0, oracleCastagnoli, p[:12])
+	return crc32.Update(c, oracleCastagnoli, p[16:oraclePageSize])
+}
+
+func oracleSealed(b []byte) []byte {
+	out := append([]byte(nil), b...)
+	binary.BigEndian.PutUint32(out[12:], oracleSum(out))
+	return out
+}
+
+func oracleZero(p []byte) bool {
+	for _, c := range p {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func oracleChecksumOK(p []byte) bool { return oracleU32(p, 12) == oracleSum(p) || oracleZero(p) }
+
 func oracleStateName(st byte) string {
 	switch st {
 	case oracleFree:
@@ -53,6 +78,9 @@ func oracleStateName(st byte) string {
 func oracleDecode(img []byte) (*oracleImage, error) {
 	if len(img) < oraclePageSize {
 		return nil, fmt.Errorf("the image is %d bytes, less than one page", len(img))
+	}
+	if !oracleChecksumOK(img[:oraclePageSize]) {
+		return nil, fmt.Errorf("page 0 stores checksum %08X, its bytes sum to %08X", oracleU32(img, 12), oracleSum(img))
 	}
 	if id := oracleU32(img, 0); id != 0 {
 		return nil, fmt.Errorf("page 0 says it is page %d", id)
@@ -72,9 +100,11 @@ func oracleDecode(img []byte) (*oracleImage, error) {
 		NextPage:     core.PageID(oracleU32(img, 44)),
 		FilePages:    oracleU32(img, 48),
 		Checkpoint:   oracleU32(img, 52),
+		RedoLSN:      binary.BigEndian.Uint64(img[56:64]),
+		CkptLSN:      binary.BigEndian.Uint64(img[64:72]),
 	}
 	switch {
-	case m.Version != 1:
+	case m.Version != 2:
 		return nil, fmt.Errorf("version %d", m.Version)
 	case m.PageSize != oraclePageSize:
 		return nil, fmt.Errorf("page size %d", m.PageSize)
@@ -96,6 +126,9 @@ func oracleDecode(img []byte) (*oracleImage, error) {
 			return nil, fmt.Errorf("the chain reaches page %d twice", id)
 		}
 		p := img[int(id)*oraclePageSize : (int(id)+1)*oraclePageSize]
+		if !oracleChecksumOK(p) {
+			return nil, fmt.Errorf("chain page %d stores checksum %08X, its bytes sum to %08X", id, oracleU32(p, 12), oracleSum(p))
+		}
 		if oracleU32(p, 0) != uint32(id) || p[4] != 5 {
 			return nil, fmt.Errorf("chain page %d says it is page %d of kind %d", id, oracleU32(p, 0), p[4])
 		}
@@ -154,7 +187,7 @@ func (d *oracleDisk) WriteAt(p []byte, off int64) (int, error) {
 		return 0, oracleErrWrite
 	}
 	if d.guard {
-		d.checkWrite(off, len(p))
+		d.checkWrite(off, p)
 	}
 	n, err := d.mf.WriteAt(p, off)
 	if err == nil && off < oraclePageSize {
@@ -173,9 +206,11 @@ func (d *oracleDisk) Sync() error {
 	return err
 }
 
-func (d *oracleDisk) Size() (int64, error) { return d.mf.Size() }
-func (d *oracleDisk) Close() error         { return d.mf.Close() }
-func (d *oracleDisk) forget()              { d.cached, d.cachedErr = nil, nil }
+func (d *oracleDisk) Size() (int64, error)      { return d.mf.Size() }
+func (d *oracleDisk) Close() error              { return d.mf.Close() }
+func (d *oracleDisk) Datasync() error           { return d.Sync() }
+func (d *oracleDisk) Truncate(size int64) error { return d.mf.Truncate(size) }
+func (d *oracleDisk) forget()                   { d.cached, d.cachedErr = nil, nil }
 
 func (d *oracleDisk) image() (*oracleImage, error) {
 	if d.cached == nil && d.cachedErr == nil {
@@ -184,7 +219,8 @@ func (d *oracleDisk) image() (*oracleImage, error) {
 	return d.cached, d.cachedErr
 }
 
-func (d *oracleDisk) checkWrite(off int64, n int) {
+func (d *oracleDisk) checkWrite(off int64, p []byte) {
+	n := len(p)
 	if d.violation != nil || n == 0 {
 		return
 	}
@@ -197,12 +233,23 @@ func (d *oracleDisk) checkWrite(off int64, n int) {
 		if id == 0 || id >= int64(len(img.state)) {
 			continue
 		}
-		if st := img.state[id]; st != oracleFree {
+		if st := img.state[id]; st != oracleFree && !d.unchanged(off, p, id) {
 			d.violation = fmt.Errorf("the store wrote page %d while the durable image, generation %d, says it is %s",
 				id, img.meta.Checkpoint, oracleStateName(st))
 			return
 		}
 	}
+}
+
+func (d *oracleDisk) unchanged(off int64, p []byte, id int64) bool {
+	lo, hi := id*oraclePageSize, (id+1)*oraclePageSize
+	if lo < off {
+		lo = off
+	}
+	if end := off + int64(len(p)); hi > end {
+		hi = end
+	}
+	return hi <= int64(len(d.mf.durable)) && bytes.Equal(p[lo-off:hi-off], d.mf.durable[lo:hi])
 }
 
 func oracleSubset(seed byte) func(int) bool {
@@ -398,9 +445,9 @@ func (r *oracleRun) checkDurable(want oracleSnap) {
 	}
 	for id, b := range want.pages {
 		at := int(id) * oraclePageSize
-		if got := r.disk.mf.durable[at : at+oraclePageSize]; !bytes.Equal(got, b) {
+		if got, sealed := r.disk.mf.durable[at:at+oraclePageSize], oracleSealed(b); !bytes.Equal(got, sealed) {
 			r.fatalf("page %d on disk differs from what was written for generation %d, first at byte %d",
-				id, want.gen, oracleFirstDiff(got, b))
+				id, want.gen, oracleFirstDiff(got, sealed))
 		}
 	}
 	if got := r.s.Meta(); got != img.meta {
@@ -761,9 +808,9 @@ func (r *oracleRun) reopen() {
 		if err != nil {
 			r.fatalf("reading page %d of recovered generation %d: %v", id, want.gen, err)
 		}
-		if !bytes.Equal(p, b) {
+		if sealed := oracleSealed(b); !bytes.Equal(p, sealed) {
 			r.fatalf("page %d of recovered generation %d reads back differently, first at byte %d",
-				id, want.gen, oracleFirstDiff(p, b))
+				id, want.gen, oracleFirstDiff(p, sealed))
 		}
 	}
 }
@@ -981,7 +1028,7 @@ func (r *oracleRun) corruptCopy(a, b byte) {
 	if n := len(img.chain); a%4 != 0 && n > 0 {
 		target = img.chain[int(a%4-1)%n]
 	}
-	if err := oracleFlipAndOpen(r.disk.mf.durable, target, int(b%64), byte(1)<<((a>>2)%8)); err != nil {
+	if err := oracleFlipAndOpen(r.disk.mf.durable, target, int(b%64), byte(1)<<((a>>2)%8), b&0x40 != 0); err != nil {
 		r.fatalf("%v", err)
 	}
 }
@@ -1046,7 +1093,13 @@ func oracleOpen(mf *memFile) (s *Store, panicked any, err error) {
 	return s, nil, err
 }
 
-func oracleRejection(target core.PageID, field int) error {
+func oracleRejection(target core.PageID, field int, reseal bool) error {
+	if !reseal {
+		if target == MetaPage && field >= 16 && field < 32 {
+			return oracleRejection(target, field, true)
+		}
+		return page.ErrChecksum
+	}
 	if target != MetaPage {
 		if field <= 4 || field == 6 || field == 7 {
 			return ErrCorrupt
@@ -1068,17 +1121,21 @@ func oracleRejection(target core.PageID, field int) error {
 	return nil
 }
 
-func oracleFlipAndOpen(image []byte, target core.PageID, field int, mask byte) error {
+func oracleFlipAndOpen(image []byte, target core.PageID, field int, mask byte, reseal bool) error {
 	mf := newMemFile()
 	mf.durable = append([]byte(nil), image...)
-	mf.durable[int(target)*oraclePageSize+field] ^= mask
+	at := int(target) * oraclePageSize
+	mf.durable[at+field] ^= mask
+	if reseal && !oracleZero(mf.durable[at:at+oraclePageSize]) {
+		copy(mf.durable[at:], oracleSealed(mf.durable[at:at+oraclePageSize]))
+	}
 	mf.live = append([]byte(nil), mf.durable...)
-	where := fmt.Sprintf("flipping bits %#02x of byte %d on page %d", mask, field, target)
+	where := fmt.Sprintf("flipping bits %#02x of byte %d on page %d (resealed %v)", mask, field, target, reseal)
 	s, panicked, err := oracleOpen(mf)
 	if panicked != nil {
 		return fmt.Errorf("%s made Open panic: %v", where, panicked)
 	}
-	want := oracleRejection(target, field)
+	want := oracleRejection(target, field, reseal)
 	if err != nil {
 		if !errors.Is(err, ErrCorrupt) && !errors.Is(err, ErrNotScuteDB) &&
 			!errors.Is(err, ErrBadVersion) && !errors.Is(err, ErrBadPageSize) {
@@ -1086,6 +1143,12 @@ func oracleFlipAndOpen(image []byte, target core.PageID, field int, mask byte) e
 		}
 		if want != nil && !errors.Is(err, want) {
 			return fmt.Errorf("%s: Open gave %v, want %v", where, err, want)
+		}
+		if errors.Is(err, page.ErrChecksum) && !errors.Is(err, ErrCorrupt) {
+			return fmt.Errorf("%s: Open gave %v; a checksum failure must also be ErrCorrupt", where, err)
+		}
+		if reseal && errors.Is(err, page.ErrChecksum) {
+			return fmt.Errorf("%s: Open gave %v, but every page was resealed, so the checksum cannot be what failed", where, err)
 		}
 		return nil
 	}
@@ -1171,6 +1234,15 @@ var oracleSeeds = [][]byte{
 		[3]byte{0, 0, 1}, [3]byte{0, 0, 1}, [3]byte{0, 0, 1}, [3]byte{3, 0, 0}, [3]byte{6, 0, 0},
 		[3]byte{7, 5, 0}, [3]byte{9, 1, 2}, [3]byte{7, 5, 0}, [3]byte{9, 2, 3}, [3]byte{13, 1, 1},
 		[3]byte{8, 2, 0}, [3]byte{3, 0, 0}, [3]byte{8, 0, 0},
+	),
+	oracleOps(
+		[3]byte{15, 0, 0x40 | 47}, [3]byte{15, 0, 0x40 | 4}, [3]byte{15, 0, 0x40 | 16}, [3]byte{15, 0, 0x40 | 24},
+		[3]byte{15, 0, 0x40 | 28}, [3]byte{15, 0, 0x40 | 40}, [3]byte{15, 0, 0x40 | 32}, [3]byte{15, 0, 0x40 | 36},
+		[3]byte{15, 0, 0x40 | 51}, [3]byte{15, 4, 0x40 | 51}, [3]byte{15, 0, 0x40 | 56}, [3]byte{15, 0, 0x40 | 63},
+		[3]byte{0, 0, 1}, [3]byte{0, 0, 1}, [3]byte{3, 0, 0}, [3]byte{6, 0, 0}, [3]byte{15, 1, 0x40},
+		[3]byte{15, 1, 0x40 | 4}, [3]byte{15, 1, 0x40 | 6}, [3]byte{15, 1, 0x40 | 7}, [3]byte{15, 1, 0x40 | 16},
+		[3]byte{15, 1, 0x40 | 19}, [3]byte{15, 1, 0x40 | 20}, [3]byte{15, 1, 0x40 | 13}, [3]byte{15, 1, 13},
+		[3]byte{15, 0, 0x40 | 44}, [3]byte{15, 0, 13},
 	),
 }
 
@@ -1362,10 +1434,12 @@ func TestEveryBitFlipInTheMetaOrFreeListHeaderIsRejectedOrAgreesWithTheDisk(t *t
 	}
 	for _, c := range cases {
 		for _, target := range c.targets {
-			for field := 0; field < 64; field++ {
+			for field := 0; field < page.HeaderSize+MetaSize; field++ {
 				for bit := 0; bit < 8; bit++ {
-					if err := oracleFlipAndOpen(c.image, target, field, byte(1)<<bit); err != nil {
-						t.Errorf("%s: %v", c.name, err)
+					for _, reseal := range []bool{false, true} {
+						if err := oracleFlipAndOpen(c.image, target, field, byte(1)<<bit, reseal); err != nil {
+							t.Errorf("%s: %v", c.name, err)
+						}
 					}
 				}
 			}

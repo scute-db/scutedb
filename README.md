@@ -6,11 +6,13 @@ A *scute* is one of the bony plates that make up a turtle's shell. A shell is
 made of plates; a database file is made of pages. 
 
 
-**Status:** Phases 0, A, B and C complete. The engine is now a real data store: typed
-rows in a heap file under RowIDs that never change, a catalog, unique,
-non-unique and bitmap indexes kept in step with the rows, and a small query
-layer (operators, a planner, Explain) behind a transaction-shaped API.
-Phase D (durability and transactions) is next.
+**Status:** Phases 0, A, B and C complete; Phase D (durability and transactions) has
+started. The engine is a real data store: typed rows in a heap file under
+RowIDs that never change, a catalog, unique, non-unique and bitmap indexes
+kept in step with the rows, and a small query layer behind a
+transaction-shaped API. Since `0x13` every page carries a checksum, so a torn
+page is reported instead of read as data, and a failed fsync stops the
+database. The write-ahead log (`0x14`) is next.
 
 **The layers today**, top to bottom. Each layer is built on the ones below it:
 
@@ -24,9 +26,9 @@ page store      one file, a free list, checkpoints                              
 pages           4,096 bytes each, read and written whole                        internal/page, fileio
 ```
 
-What it does not do yet: survive a crash between two checkpoints, undo a
-failed change, or keep two transactions out of each other's way. Those are
-Phase D.
+What it does not do yet: keep rows written after the last checkpoint through a
+crash, undo a failed change, or keep two transactions out of each other's way.
+Those are the rest of Phase D.
 
 ---
 
@@ -48,6 +50,7 @@ make demo-heap             # a slotted page in hex, a tombstone vs a free slot, 
 make demo-index            # point lookup by a unique index vs a full scan over 100,000 rows
 make demo-bitmap           # low vs high cardinality: bitmap index vs B+Tree index vs full scan
 make demo-query            # Explain plans, index vs seq scan, a million-row streaming scan, update/delete by Where
+make demo-durability       # torn pages caught, what a power cut keeps, a real kill -9, the price of a sync per insert
 ```
 
 ---
@@ -60,7 +63,7 @@ make demo-query            # Explain plans, index vs seq scan, a million-row str
 | **A** | Bytes & the B+Tree | **done** |
 | **B** | Persistence — storage manager, buffer pool, locking | **done** |
 | **C** | A real data store — schema, rows, indexes | **done** |
-| D | Transactions — WAL, recovery, 2PL, MVCC | next |
+| D | Transactions — WAL, recovery, 2PL, MVCC | in progress (`0x13` done) |
 | E | Beyond — LSM engine, Raft, server, query planner | |
 
 ---
@@ -166,7 +169,7 @@ SQLite defaults to 4 KB, InnoDB uses 16 KB.
 | 6 | 2 | item count | |
 | 8 | 2 | free start | moves as the page fills |
 | 10 | 2 | free end | moves down once slots exist (`0x0F`) |
-| 12 | 4 | reserved | checksum lands here in `0x13` |
+| 12 | 4 | checksum | CRC32-C of the other 4092 bytes (`0x13`) |
 
 Big-endian is deliberate: it reads correctly in a hexdump, and big-endian
 integers sort correctly when compared as raw bytes, which is what makes them
@@ -183,7 +186,7 @@ Reading page 900,000 costs exactly what reading page 0 costs.
 **Verify it yourself** — `make hexdump`:
 
 ```
-00000000  00 00 00 00 01 00 00 01  00 24 10 00 00 00 00 00  |.........$......|
+00000000  00 00 00 00 01 00 00 01  00 24 10 00 8f fe be 2e  |.........$......|
 00000010  68 65 6c 6c 6f 20 66 72  6f 6d 20 70 61 67 65 20  |hello from page |
 ```
 
@@ -684,7 +687,7 @@ Deliberate, each one is a later step:
 - ~~The B+Tree is pointers in memory and nothing persists~~ → fixed in `0x09` and `0x0B` (nodes are pages, the tree lives on disk)
 - ~~No way to find item *n* without walking items 1..*n-1*~~ → fixed in `0x0F` (slot directory)
 - ~~`File.Allocate` never reuses a freed page~~ → fixed in `0x0A` (free list)
-- The reserved header bytes hold no checksum → `0x13`
+- ~~The reserved header bytes hold no checksum~~ → fixed in `0x13` (CRC32-C on every page)
 - ~~Nothing is thread-safe~~ → fixed in `0x0C` and `0x0D`
 
 ---
@@ -714,7 +717,7 @@ and SQLite use:
 
 ```
 region         bytes         holds
-page header    0..15         id, kind, key count, free start, free end
+page header    0..15         id, kind, key count, free start, free end, checksum
 node header    16..23        next leaf / first child, level, 2 pad
 slot array     24..          4 bytes per entry, in KEY order
 free space                   shrinks from both ends
@@ -768,7 +771,7 @@ with `xxd` — no ScuteDB code involved in the reading:
 
 ```
 $ xxd -s 4096 -l 32 tree.db
-00001000: 0000 0001 0300 0002 0020 0fe4 0000 0000  ......... ......
+00001000: 0000 0001 0300 0002 0020 0fe4 9431 210a  ......... ...1!.
 00001010: 0000 0002 0000 0000 0ff2 000e 0fe4 000e  ................
 ```
 
@@ -782,7 +785,7 @@ Decoding it by hand, left to right:
 | `0002` | 2 | key count |
 | `0020` | 32 | free start, `24 + 2 slots x 4` |
 | `0fe4` | 4068 | free end, where the lowest cell begins |
-| `0000 0000` | — | reserved for the checksum in `0x13` |
+| `9431 210a` | 0x9431210A | CRC32-C of the page's other 4092 bytes, stamped by `page.File.Write` (`0x13`) |
 | `0000 0002` | 2 | next leaf is page 2 |
 | `0000` | 0 | level, 0 means leaf |
 | `0000` | — | padding, keeps slots 4-byte aligned |
@@ -845,14 +848,17 @@ everything else:
 ```
 page 0, the meta page
 
-0000  00 00 00 00 01 00 00 00  00 38 10 00 00 00 00 00  |.........8......|
-0010  53 43 55 54 45 44 42 00  00 00 00 01 00 00 10 00  |SCUTEDB.........|
+0000  00 00 00 00 01 00 00 00  00 48 10 00 2C 03 BA 7A  |.........H..,..z|
+0010  53 43 55 54 45 44 42 00  00 00 00 02 00 00 10 00  |SCUTEDB.........|
 0020  00 00 00 01 00 00 00 00  00 00 00 00 00 00 00 02  |................|
 0030  00 00 00 10 00 00 00 02  00 00 00 00 00 00 00 00  |................|
+0040  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
 
 offset    bytes                      meaning
+8..9      00 48                      free start = 72, after the 56 meta bytes
+12..15    2C 03 BA 7A                checksum = CRC32-C of the other 4092 bytes
 16..23    53 43 55 54 45 44 42 00    magic = "SCUTEDB", NUL-terminated
-24..27    00 00 00 01                format version = 1
+24..27    00 00 00 02                format version = 2
 28..31    00 00 10 00                page size = 4096
 32..35    00 00 00 01                root = page 1
 36..39    00 00 00 00                free list = none (nothing is free)
@@ -860,6 +866,8 @@ offset    bytes                      meaning
 44..47    00 00 00 02                next page to hand out = 2
 48..51    00 00 00 10                pages the file holds = 16 (65536 bytes)
 52..55    00 00 00 02                checkpoint generation = 2
+56..63    00 00 00 00 00 00 00 00    redo LSN = 0 (the log arrives in 0x14)
+64..71    00 00 00 00 00 00 00 00    checkpoint LSN = 0
 ```
 
 Page 0 doubles as the "no page" value — `root = 0` means no root yet, and a
@@ -872,7 +880,7 @@ a root or a free page, because it is always this page.
 
 ```
 open a text file          -> rejected, not a scutedb file
-open a version-2 file     -> rejected, unknown format version
+open a version-3 file     -> rejected, unknown format version
 open 8192-byte pages      -> rejected, wrong page size
 ```
 
@@ -884,7 +892,7 @@ quietly return wrong rows, which is worse. Two rules make the refusal *useful*:
   newer. The magic answers "is this ours?"; the version field answers "which
   one?". Keeping them apart is what lets a reader say *this is a ScuteDB file,
   newer than me* instead of *this is not a ScuteDB file*.
-- **Check identity, then version, then everything else.** Everything after the
+- **Check identity, then version, then the checksum, then everything else.** Everything after the
   version is allowed to change between versions — including the page header — so
   a newer file must be recognised before any of it is read.
 
@@ -966,7 +974,7 @@ and the order is the whole algorithm:
 
 The meta page is written last. A crash anywhere before step 5 leaves page 0
 describing the previous checkpoint, with nothing it points at disturbed. That
-relies on a 56-byte write being atomic, which holds because it sits inside one
+relies on a 72-byte write being atomic, which holds because it sits inside one
 disk sector; Postgres makes the same bet with `pg_control`, which it keeps under
 512 bytes for exactly this reason. On macOS a plain `fsync` does not flush the
 drive's own write cache, but Go's `File.Sync` already issues `F_FULLFSYNC` there
@@ -1172,8 +1180,10 @@ free pages in a B-Tree of its own. Postgres keeps its checkpoint location in
 
 **Known limits**, each deliberate:
 
-- A single meta page relies on a sector-sized write being atomic. Two alternating
-  meta pages with checksums remove that assumption; checksums arrive in `0x13`.
+- A single meta page relies on a sector-sized write being atomic. Since `0x13` the
+  meta page carries a checksum, so a damaged first sector is caught, but with one
+  meta page the store then refuses to open; two alternating meta pages would let
+  it fall back.
 - A database path whose *final* component is a symlink with a relative target
   cannot be opened if that target, joined to the link's directory, is longer than
   `PATH_MAX` (1024 bytes on macOS). Resolving it without building that string
@@ -2781,23 +2791,686 @@ Deliberate, each one is a later step:
 
 ---
 
+## Phase D — Transactions
+
+### `0x13` Durability, and the lie of Write()
+
+A program calls `Write`, gets `nil` back, and believes its data is safe. It is
+not. The bytes sit in the operating system's memory, and a power cut can still
+take them, or take *part* of them. This step makes ScuteDB notice when that
+happened, and shows exactly what survives which kind of crash. The first
+sections are about pages and the file. The section "Through the database" then
+does the same to whole tables: a real `kill -9`, a power cut, and the price of
+syncing every insert.
+
+**In short:** every page now carries a CRC32-C checksum, so a half-written page is
+an error instead of silently wrong data; the file format is version 2; a fake
+disk proves which writes a power cut keeps; and a database promises only what
+its last finished `Checkpoint` wrote. A crash at a quiet moment falls back to
+exactly that. A crash in the middle of a checkpoint can leave a mix of old and
+new rows that nothing reports, until the log of `0x14`.
+
+#### Page checksums
+
+A **checksum** is a small number computed from a block of bytes. Store it next
+to the bytes; later, compute it again. If the two differ, the bytes changed.
+
+ScuteDB uses **CRC32-C** (a *cyclic redundancy check*, 32 bits, with the
+*Castagnoli* polynomial). Three reasons:
+
+- It is built for accidents, not attackers. Any set of 1, 2 or 3 flipped bits
+  anywhere in a page is caught (a small program checked every 2- and 3-bit
+  pattern for a 4096-byte page: none goes unnoticed). So is any damage that
+  stays inside 4 bytes in a row, with one exception at the checksum field
+  itself, explained below. Anything else slips through about once in 4 billion.
+- Modern CPUs have an instruction for it. Go's `hash/crc32` uses it. Measured on
+  this Apple M1 Pro: **482–502 ns per 4096-byte page**, 8.2–8.5 GB/s (three runs of
+  `BenchmarkChecksumOfOnePage`). SHA-256 of the same bytes took 1.83 µs, 3.7
+  times longer, to guard against an attacker a database file does not have.
+- Others chose it too: InnoDB, ext4 and btrfs metadata, iSCSI.
+
+Where it lives: the 4 reserved header bytes, which waited for this since `0x02`.
+
+```
+page header, format version 2 (16 bytes, big-endian)
+offset  0       4     5      6           8            10          12         16
+        page id kind  flags  item count  free start   free end    CRC32-C    data...
+        4 bytes 1     1      2           2            2           4
+                                                                  ^ covers bytes 0..11 and 16..4095,
+                                                                    everything except itself
+```
+
+**A checksum in the middle of what it covers.** The CRC reads bytes 0..11, then
+16..4095, as one stream. Its promise about a *burst* (damage that stays inside
+one short run of bits) holds only for a run in that stream. Damage that crosses byte 12 or byte 16 hits the
+end of one part, the stored checksum and the start of the other part. To the
+CRC that is scattered damage, so the promise does not cover it. A test checks
+every 4-byte window of a page, using the fact that a CRC is linear:
+
+```
+4-byte windows that stay inside 0..11, 12..15 or 16..4095   4,087   none hides anything
+4-byte windows that cross an edge of the checksum field         6   3 can hide damage
+damage patterns those 3 windows let through                    7   e.g. bytes 9..12 XOR EF BA 27 56
+runs of 32 bits, in the order the CRC reads them,
+  that cross an edge                                           62   33 can hide damage
+```
+
+All of these sit in bytes 8..19, and bytes 8..11 are the free start and free
+end. A torn write cannot cause them: those bytes all live in sector 0. Any other
+damage there is caught with the same odds as anywhere else, all but about 1 in 4
+billion. Rule C11 fixed the field at offset 12, so this is a known limit, pinned
+by a test that shows the 7 patterns passing `Verify`. A checksum stored after
+the bytes it covers, as on a network packet, has no such gap.
+
+Three rules, each with its own test:
+
+- **Write stamps a private copy.** `page.File.Write` copies the page, seals the
+  copy, and writes the copy. The caller's page is never touched. This matters
+  because a buffer pool frame is read by other goroutines while it is flushed.
+  A test writes a frame from two goroutines while four others read it;
+  `-race` is clean. Planting the obvious bug (seal in place) makes it fail.
+  The cost is one 4 KB copy per write.
+- **Read checks every page.** `page.File.Read` returns `page.ErrChecksum` on a
+  mismatch, and no page with it, so a caller cannot use the damaged bytes by
+  mistake. `ReadRaw` skips the check; only code that must look at bad bytes
+  uses it (the meta page, below, and diagnostics). On an in-memory file a checked
+  read took 1085–1283 ns against 723–741 ns raw.
+- **An all-zero page is valid.** The file grows by writing zeros, so a page that
+  was never written is all zeros, and it has no checksum yet. Postgres has the
+  same rule.
+
+`pagestore` wraps `page.ErrChecksum` from data pages as `pagestore.ErrCorrupt`,
+so `errors.Is(err, ErrCorrupt)` and `errors.Is(err, page.ErrChecksum)` are both
+true. Code that already handled "corrupt" handles "torn" with no change.
+
+#### Format version 2: the meta page
+
+```
+page 0, the meta page, version 2
+offset   size  field
+0..15    16    page header (kind = meta, free start = 72, CRC32-C at 12..15)
+16..23   8     magic "SCUTEDB\0"
+24..27   4     format version = 2          (was 1)
+28..31   4     page size = 4096
+32..35   4     root page
+36..39   4     first free-list page
+40..43   4     free page count
+44..47   4     next page to hand out
+48..51   4     pages the file holds
+52..55   4     checkpoint generation
+56..63   8     redo LSN        new: where crash recovery starts reading the log
+64..71   8     checkpoint LSN  new: where the last checkpoint record sits in the log
+72..4095       zeros
+```
+
+An **LSN** (*log sequence number*) is a position in the write-ahead log. There is
+no log yet (`0x14`), so both are zero. `SetRedoLSN` and `SetCkptLSN` change them
+in memory; only the next `Checkpoint` (or `Close`) writes them. Lagging one
+checkpoint behind is safe; `0x14` explains why.
+
+**The order of checks on open:** magic, then version, then page size, then the
+checksum, then everything else. `pagestore` reads page 0 *raw* for this. A
+version-1 file has no checksum at all, and a future version may move it, so a
+checksum failure must never hide "this file is newer than me". A version-1 file
+gives `ErrBadVersion`, never `ErrChecksum`.
+
+**The meta page cannot tear.** All 72 meaningful bytes sit in the first 512-byte
+sector, and the other seven sectors are zeros in every version. Any mix of old
+and new sectors is therefore exactly the old page or exactly the new one. A test
+cuts the power in the middle of a real checkpoint's meta write, keeping 0 to 8
+sectors: 0 reopens the old checkpoint, 1 to 8 the new one, every time.
+
+#### Torn sectors
+
+A drive promises that one **sector**, 512 bytes, is written all or nothing. A page
+is eight sectors. Cut the power mid-write and some sectors are new, some old: a
+**torn page**. From `make demo-durability`, a checkpointed leaf rewritten in
+place, with the power cut after 3 sectors:
+
+```
+sector   bytes        holds
+0           0..511    new        <- the header is here, so it says "btree-leaf, 7 items"
+1         512..1023   new
+2        1024..1535   new
+3        1536..2047   old
+...
+7        3584..4095   old
+
+it stores checksum 83B75551; the bytes on disk sum to F7FC5C85.
+Read says: scutedb/pagestore: structure is inconsistent: scutedb/page: checksum mismatch,
+the page is torn or corrupt: page 1 stores 83B75551, its bytes sum to F7FC5C85
+
+sectors kept   0 old page whole | 1..7 ErrChecksum | 8 new page whole
+```
+
+Before this step that page read back without error, and a B+Tree would have
+followed slots into the old half. The checksum turns silent garbage into an
+error, through every layer: `pagestore.Read`, `bufpool.Fetch` (which keeps no
+frame for the page and leaves nothing pinned), and `disktree.Get`, which returns
+the error and never a wrong row.
+
+**Repair is not here yet.** Detecting a torn page is half the job; the other half
+needs a good copy. In `0x14` the log stores a *full-page image*, a whole copy of a
+page the first time it changes after a checkpoint, and recovery writes it back.
+That is Postgres's `full_page_writes`. InnoDB instead writes every page twice,
+first to a *doublewrite buffer*. A test already shows the repair step works:
+rewrite the torn page whole, and it reads cleanly again.
+
+#### fsync, fdatasync, F_FULLFSYNC
+
+`fsync` pushes a file's changed bytes *and* its metadata (size, times) to the
+drive. `fdatasync` skips metadata not needed to read the data back, which can
+save a write; `fileio.File.Datasync` is `fdatasync` on Linux. On macOS a plain
+`fsync` stops at the drive's own cache, so Go's `File.Sync` sends `F_FULLFSYNC`,
+and `Datasync` calls `Sync`. Measured in `0x13-core` on this machine (300
+one-page writes per run, three runs):
+
+```
+write one page, no sync            3.7 - 3.9 µs
+write one page, then Sync          3.98 - 4.01 ms    (F_FULLFSYNC)
+write one page, then Datasync      3.62 - 3.89 ms    (the same call on macOS)
+write one page, then Sync, faultfs 0.61 - 0.75 µs
+```
+
+A real flush costs about a thousand buffered writes. That is why databases batch
+syncs, and why the tests use a fake disk.
+
+#### The lie of Write(), and kill -9 versus power loss
+
+`write` puts bytes into the **page cache**, the kernel's in-memory copy of the
+file. Reads see them at once. They reach the drive later, or when someone syncs.
+
+- **`kill -9`** ends the process, not the kernel. Everything handed to `write` is
+  still in the cache and still reaches the drive. It cannot lose a byte.
+- **A power cut** loses the cache. Only synced bytes survive, plus whatever the
+  kernel happened to write back, perhaps torn.
+
+The demo does both to the same work: 100 pages checkpointed, then 100 more
+written, every `Write` returning `nil`, 206 writes pending in the fake cache:
+
+```
+after          late pages in the file   checkpointed pages intact
+kill -9        100 of 100                100 of 100
+power cut        0 of 100                100 of 100
+```
+
+Either way the store reopens at its last checkpoint: the meta page never heard of
+the late pages. 20 more power cuts with random kept and torn writes after a
+checkpoint: 20 of 20 reopened with every checkpointed page whole.
+
+**fsyncgate.** In 2018 Postgres found that when `fsync` failed on Linux, the kernel
+could drop the unwritten pages, mark them clean, and report success on the next
+`fsync`. The demo: a checkpoint whose fsync fails, then a raw retry that returns
+`nil`. Before the power cut, reads showed 10 of 10 pages. After it, 0 of 10 were on
+the disk. So `pagestore` already treats the first failed fsync as final: the store
+is **poisoned**, every later call returns `ErrPoisoned`, nothing retries, `Close`
+writes nothing, and only reopening the file recovers. New tests fail each fsync
+inside a checkpoint in turn and check the store reopens at a consistent
+checkpoint after a kill and after a power cut.
+
+**Reopening must not trust the cache.** Reopening has a trap of its own, and
+the first version of this step fell into it. A reopened store read its pages
+through the cache, which still showed the writes the failed fsync had dropped. Nothing wrote them again: the pages were no longer "dirty", so
+no later fsync carried them. The next checkpoint and close returned `nil`, and a
+power cut then brought back the older page, with a valid checksum. Through the
+B+Tree: key 42 was found, `Validate` passed, `Checkpoint` and `Close` succeeded,
+and after the power cut `Get(42)` said "not found" with no error.
+
+The fix: `Open` now copies every page it has handed out (pages 1 to next page
+minus 1) from the cache back to the file, byte for byte, before its one fsync.
+Whatever the reopened store shows is then on the disk.
+
+```
+after the failed fsync   cache shows page 1 new                 disk: page 1 old (write dropped)
+Open, before the fix     shows new, writes page 0 only, fsync   disk: page 1 still old
+Open, now                copies pages 1..n-1 back, fsync        disk: page 1 new
+```
+
+From the demo: 10 checkpointed pages rewritten in place, a checkpoint whose
+fsync fails, `kill -9`, reopen, power cut. Before the fix 0 of 10 rewrites
+survived; now 10 of 10 do.
+
+- It copies raw bytes and never reseals, so a torn page stays torn and still
+  fails its checksum.
+- It is the same for a clean file: `Open` cannot tell whether the last run
+  ended well. Measured with `BenchmarkOpeningAStoreOnARealFile` (three runs of
+  20 opens on a busy machine), most of the cost is the one `F_FULLFSYNC`:
+
+  ```
+  store size            open before      open now
+  16 pages, 64 KB       4.5 - 4.9 ms     5.6 - 8.9 ms
+  1,024 pages, 4 MB     6.1 - 9.4 ms     6.4 - 11.2 ms
+  16,384 pages, 64 MB   6.0 - 12.4 ms    20.5 - 22.4 ms
+  ```
+- A power cut during that copy can tear a page whose old copy on the disk was
+  whole. The checksum catches it; before `0x14` nothing repairs it.
+
+Postgres does the same job with its log: after a failed fsync it stops
+(`PANIC`), and recovery replays the log, which writes every page changed since
+the last checkpoint again. From `0x14` ScuteDB can do it that way too.
+
+#### What is promised now
+
+Until the log arrives in `0x14`, a ScuteDB file is consistent **only after a
+clean `Checkpoint` or `Close`** (and every `Open` makes what it shows durable
+before it returns). A crash between checkpoints falls back to the last
+one, provided nothing overwrote a page that checkpoint uses. The buffer pool
+does write pages in place between checkpoints, so before `0x14` such a crash can
+leave a damaged tree. The checksum makes a torn page *visible*; it cannot undo it.
+A *whole* page of the wrong age has a good checksum, so the checksum cannot see
+it at all ("A checkpoint cut in half", below).
+
+#### Through the database
+
+Everything above was about single pages. A database is rows, a catalog (the list
+of tables and indexes) and index trees, spread over many pages. The same
+questions come back one level up.
+
+**The promise, said plainly (rule C10).** Until the write-ahead log of `0x14`:
+
+- After `Checkpoint` or `Close` returns `nil`, everything written before it is on
+  the disk and the file is consistent.
+- Rows written after the last checkpoint are **lost by any crash**. `Insert`
+  returning `nil` means "it is in memory", nothing more.
+- A crash while changed pages are being written over old ones can **damage**
+  the file. That happens inside `Checkpoint`, and whenever the buffer pool
+  writes a page early. It cannot be undone yet, and it is **not always
+  reported**:
+  - a torn page (half old, half new) is always reported, by its checksum;
+  - whole pages of different ages are reported only if rows and indexes stop
+    agreeing (`Check` fails, or the file does not open);
+  - whole pages of different ages that still agree are reported by nothing.
+    The file opens, passes `Check`, and holds some of the later changes
+    without the others.
+
+That is the promise of a text editor that saves in place: your work is safe at
+the last Save, as long as the power does not fail *during* a Save.
+
+**Three places a row can be.** A crash is a question about which of them
+survive.
+
+```
+              buffer pool            page cache             disk
+              (our process)          (the kernel)           (the drive)
+Insert        row is here            -                      -
+page written  row is here            row is here            -
+fsync         row is here            row is here            row is here
+
+kill -9       lost                   kept                   kept
+power cut     lost                   lost                   kept
+```
+
+The **buffer pool** is ScuteDB's own memory of pages (`0x0B`). It writes a
+changed page to the file when it runs out of room (an *eviction*) or at a
+checkpoint. A checkpoint writes every changed page, calls `fsync`, and only then
+writes the *meta page* (page 0), which says where everything is.
+
+**The file system is now a parameter.** `db.Options` has a new field,
+`FS fileio.FS`. `db.CreateWith(path, db.Options{FS: disk})` makes its file, opens
+it and syncs its directory through that value and nothing else. Leave it empty
+and the real file system is used, so `db.Create(path)` and `db.Open(path)` work
+as before. This is what lets a test put a whole database on the fake disk.
+
+**A real `kill -9`.** The test starts a child process, the test program run
+again with an environment variable set. The child inserts N rows, calls
+`Checkpoint`, prints N, inserts M more rows, changes all N old rows, deletes
+half of them, reads everything back, prints `ready` and waits on its standard
+input. The parent sends `SIGKILL` only after it has read `ready`. No sleeps.
+
+One detail decides whether the test means anything. If the pool evicted a
+changed page before the kill, that page would be in the file with the old meta
+page: a mix. So the child's pool is large (4,096 frames), and before it says
+`ready` it checks the pool's counters: 0 evictions and 0 page writes since the
+checkpoint. If not, it exits instead. A second test gives a child 12 frames
+and checks that it refuses.
+
+```
+child   checkpointed   written after   read back before the kill   rows after reopen
+1       0              40              40                          0
+2       1              300             301                         1
+3       250            1               126                         250
+4       600            600             900                         600
+5       1,500          900             1,650                       1,500
+```
+
+Every write returned `nil`, every read saw it, and after the kill exactly the
+checkpointed rows are back, with their old values, and `db.Check` passes. The
+demo does 20 more: 20 of 20.
+
+**The power cut, which a kill cannot show.** `kill -9` cannot lose the page
+cache. The fake disk can. The same work on `faultfs` (1,000 rows, checkpoint,
+1,000 more), from `make demo-durability`:
+
+```
+after                   rows   Check   file pages that differ from the checkpoint
+kill -9 (cache kept)    1000   ok      47
+power cut (cache lost)  1000   ok      0
+```
+
+The kill leaves 47 late pages in the file; the power cut leaves none. The
+database is the same either way, because the last checkpoint's meta page never
+points at them. A power cut may also keep *some* unsynced writes, and tear some.
+The tests try 55 such plans (none, all, a prefix, every write torn after 0 to 7
+sectors, 40 random mixes): the checkpointed rows come back every time.
+
+**Why the pool size matters, measured.** An 8-frame pool must write pages early
+to make room. From the demo, 20 runs each, 300 rows checkpointed, then 20 to 420
+more:
+
+```
+crash                         back at the checkpoint   fails Check   does not open   opens with other rows
+kill -9 (keeps early writes)  3                        1             16              0
+power cut that keeps none     20                       0             0               0
+```
+
+A page written early overwrites a page the last checkpoint still uses. The kill
+keeps that page and loses the pages that went with it. This is the third line
+of the promise, in numbers. Here the damage showed every time, but only
+because of the workload: an insert also changes an index, and `Check` compares
+every row with every index. A test does the same with changes that touch no
+index (a new name of the same length): 60 kills with a 6-frame pool, and 60 of
+60 files opened and passed `Check` with only some of the later changes.
+Postgres and InnoDB allow early writes too (it is called *steal*), and they are
+safe only because the log can undo and redo them. ScuteDB gets that log in
+`0x14`.
+
+**A checkpoint cut in half.** A large pool does not make `Checkpoint` itself
+safe. `Checkpoint` writes every changed page *over* the old one, then calls
+`fsync`, then writes the meta page. If the power fails after some of those page
+writes reached the drive, the old meta page points at a mix of old and new
+pages. Each page is whole, so each checksum is good.
+
+From the demo: 1,000 accounts, `Checkpoint`, then move 300 from account 999 to
+account 0. The two rows sit on two pages and no index holds a balance. The
+next `Checkpoint` writes those two pages, and the power fails before its first
+`fsync`:
+
+```
+page writes on the drive   Open   Check   account 0   account 999   sum of all balances
+none                       ok     ok      0           99,900        49,950,000
+only the first             ok     ok      300         99,900        49,950,300
+only the second            ok     ok      0           99,600        49,949,700
+both                       ok     ok      300         99,600        49,950,000
+```
+
+Two of the four files hold half of the transfer: money made, or money gone.
+They open and pass `Check` (and, in the test, `pagestore.Verify`). Nothing can
+tell, because nothing is damaged *inside* any page. So calling `Checkpoint` puts the
+checkpoint before it at risk for a moment.
+
+A bank clerk who updates two ledger pages with a pen, one after the other, has
+the same problem if the lights go out between the pages. The fix is the same
+too: first write "move 300 from 999 to 0" in a separate journal, then touch the
+ledger. That journal is the write-ahead log of `0x14`. Postgres, InnoDB and
+SQLite never overwrite a page before the change is in their log (SQLite's
+older mode saves the old page in a rollback journal first).
+
+A test pins all four rows of that table with 40 accounts. A second test cuts 60
+random checkpoints short and keeps a random half of each one's whole page
+writes: 18 files came back at the last checkpoint, 9 at the one being written,
+10 opened and passed `Check` with a mix of the two, 21 failed `Check`, 2 did not
+open. No row ever held a value that neither checkpoint wrote, and nothing
+panicked.
+
+**A torn page in a database is found, not served.** A test stops a checkpoint at
+its first `fsync`, cuts the power, and keeps one page write torn after 1 to 7
+sectors. Over 8 different pages: 56 torn pages, all 56 reported as
+`pagestore.ErrCorrupt` (and `page.ErrChecksum`), 35 already by `Open`, 21 by a
+later `Check`. No scan returned a row the checkpoint did not hold.
+
+**A failed fsync poisons the database.** `pagestore` already refuses to go on
+after a failed `fsync` (fsyncgate, above). `db` now does the same one level up:
+`Checkpoint` returns `db.ErrPoisoned`, and from then on every call that could
+report success returns it too: `Checkpoint`, `Insert`, reads, `Commit`, `Check`,
+DDL, `Close`. `Commit` matters most: it is the call a program reads as "my work
+is accepted", so a transaction that is still open when the fsync fails cannot
+commit. (A review found that `Commit` still returned `nil` here; it now asks the
+database first, and a refused transaction stays open rather than "done".)
+Nothing is retried; a test counts
+the fsyncs after the failed one and finds 0. A checkpoint with free pages makes
+3 fsyncs. The test fails each of the three in turn. Reopening is the only way
+back, and whatever the reopened database shows is on the disk.
+
+**What durability costs.** Inserts into one table on a real file (this Apple M1
+Pro, APFS), with a checkpoint after every row, every 100, every 10,000. Three
+runs of `BenchmarkInsertsWithACheckpointEvery`:
+
+```
+checkpoint every   time per row       rows per second     rows a crash can lose
+1 row              8.98 - 9.24 ms     108 - 111           0
+100 rows           110 - 111 µs       8,981 - 9,061       up to 99
+10,000 rows        6.6 - 6.7 µs       148,320 - 151,089   up to 9,999
+1 row, fake disk   23.7 - 24.4 µs     40,919 - 42,242     (no real fsync)
+```
+
+One checkpoint is two `fsync` calls of about 4 ms each. An insert is a few
+microseconds. Syncing every row is about 1,350 times slower than every 10,000 rows.
+On the fake disk the same work takes 24 µs, so the gap is the drive, not the
+code. Every database has this dial: Postgres `synchronous_commit`, MySQL
+`innodb_flush_log_at_trx_commit`, SQLite `PRAGMA synchronous`. They can leave it
+on "safe" because they sync a small log, not whole pages, and let many commits
+share one sync. That is `0x14`.
+
+**Damage under a good checksum.** Older tests flipped bytes to check that the
+catalog, heap and tree readers return errors and never panic. In a version 2
+file the checksum now rejects those bytes first. So each layer has a twin test
+that flips the same bytes in a real file and *restamps* the checksum (a small
+helper, `internal/hostile`), so the reader behind the checksum is still reached:
+
+```
+layer       flips   old checksum kept   restamped: caught by the layer   unnoticed
+db          160     160 caught          151                              9
+heap        300     300 caught          131                              169
+disktree    120     120 caught          82                               38
+table       150     150 caught          85                               65
+exec        100     100 caught          70                               30
+```
+
+"Unnoticed" means the flip landed in row bytes or unused space, where only a
+checksum can see it. That column is the reason the checksum exists.
+
+#### The fake disk (`internal/faultfs`, from `0x13-core`)
+
+```
+file "data.db"   cache    what ReadAt sees          [ page 0 v2 | page 1 v2 ]
+                 pending  writes not yet on disk    0: write 0..4095  1: write 4096..8191
+                 durable  what the drive holds      [ page 0 v1 | page 1 v1 ]
+```
+
+`Crash(plan)` cuts the power for all files at once; a plan says which pending
+writes reached the drive and how many 512-byte sectors of each survive.
+`Restart` models `kill -9`: the cache is kept, open handles die. `FailSyncs`
+gives fsyncgate behaviour, and `GateSync` parks a sync on a channel so a test can
+act while it waits (the meta-tear test above uses it). Its own model test ran
+200 runs of 500 steps with 12,501 crashes; coverage 100%.
+
+`pagestore.CreateFile(f)` and `OpenFile(f)` take any `fileio.File`, so a store can
+live on `faultfs`. On success the store owns `f`; on error the caller still owns
+it and must close it. Making the file's *name* durable is the caller's job
+(`FS.SyncDir`); the path-based `Create` and `Open` still do it themselves.
+
+#### How it is tested
+
+- A model test writes, syncs, kills and cuts the power at random over a page file
+  and checks every page after each crash: it must be a version that was really
+  written, or fail its checksum. 120 seeds: 9,004 crashes, 3,015 torn pages, every
+  one caught, none slipped through.
+- A model test runs random copy-on-write work on a store over `faultfs`: 60 seeds
+  of 250 steps, 755 kills, 1,527 power cuts, 1,444 failed checkpoints (244 of
+  which a restart adopted), always reopening at an allowed checkpoint with every
+  page byte-identical.
+- 20 new hostile files damage bytes *without* fixing the checksum: each is
+  rejected with `ErrCorrupt` plus `page.ErrChecksum`, or with `ErrBadVersion`,
+  `ErrBadPageSize`, `ErrNotScuteDB` when the damage is in a field checked first.
+- Every bit of the first 72 bytes of the meta page and of a free-list page is
+  flipped, both with and without resealing the checksum: 3,456 opens.
+- Fuzzers, 60 s each with `-parallel 2` on a shared machine, no failures (the
+  last three run again after `Open` started rewriting pages):
+
+  ```
+  FuzzTornPagesNeverPassTheirChecksum                 83,322 runs   new
+  FuzzVerifyNeverPanicsAndCatchesEverySingleBitFlip  4,123,097 runs   new
+  FuzzOpenNeverPanicsOnArbitraryBytes               1,690,379 runs   new reseal mode
+  FuzzDiskImageAgreesWithTheStore                      41,260 runs   new reseal mode
+  FuzzCorruptPagesNeverPanic (disktree)                15,373 runs   unchanged, still no panic
+  ```
+- Sixteen bugs planted by hand, one at a time, each made a test fail. Among them:
+  sealing the caller's page in place (the `-race` reader test caught it),
+  checking the checksum before the version (every version-1 file became
+  "corrupt"), the IEEE polynomial instead of Castagnoli, a zero checksum meaning
+  "not checked", a checksum failure not wrapped as `ErrCorrupt`, the redo LSN not
+  written by `Checkpoint`, the checkpoint LSN not read back by `Open`, `SetRedoLSN`
+  not marking the store dirty, and a failed `Sync` that did not poison.
+- A review then found three problems; each now has a test that fails without
+  its fix: the burst claim (now stated with its limit, and the limit pinned),
+  `nodepage.Describe` still calling the stored CRC "reserved", and the reopen
+  hole above (a `pagestore` test for each way in: kill, discard, a failed open;
+  and a B+Tree test of 600 keys, overwrites and deletes, through a failed fsync,
+  a reopen and a power cut).
+- It also listed thirteen planted bugs no test caught. Each is caught now:
+  `File.Read` handing back the damaged page with the error, `SetCkptLSN` not
+  marking the store dirty, `Verify` reading the meta page through the checksum
+  (a bare `page.ErrChecksum`, not `ErrCorrupt`), `Verify` ignoring the LSNs,
+  `Durable()` moving before the meta page's fsync, a refused `Create` leaking its
+  file, a third fsync on a checkpoint with nothing free, the meta hexdump
+  stopping before the checkpoint LSN, `DescribeMeta` never naming a damaged
+  checksum, and the four LSN accessors without the mutex (caught by `-race`).
+- Coverage, each package measured with `-cover` on its own tests: `page` 97.0%,
+  `pagestore` 99.2%, `nodepage` 96.9%, `disktree` 97.0%, `faultfs` 100%.
+
+Through the database (65 new tests, fuzz targets and benchmarks in all):
+
+- The real `kill -9` test above: 5 children in a normal run, none under
+  `-short`, plus the child that must refuse. It waits on a pipe, never on a clock.
+- A model test does random inserts, updates, deletes, checkpoints, index drops
+  and rebuilds, clean reopens, kills and power cuts on the fake disk, and keeps
+  a plain map of what the last checkpoint held. 40 seeds: 7,858 row changes, 857
+  checkpoints, 221 index drops and rebuilds, 344 clean reopens, 425 kills and 674
+  power cuts, every one back at exactly its last checkpoint with `Check` passing.
+- The same with a 6-frame pool, which writes pages early: 483 power cuts that
+  keep no unsynced write, all exact. And 60 kills between checkpoints, where no
+  promise holds: 44 came back at the checkpoint, 9 failed `Check`, 7 did not
+  open, none panicked, and no row held a value that was never written.
+- Torn pages, the three fsyncs of a checkpoint failing one by one, a failed
+  fsync inside `Close` and inside DDL, a directory sync that fails, and a file
+  handle count that must be zero after every failure.
+- Every crash in the tests above happens at a quiet moment, or tears a page.
+  Three more tests cover what was missing, a crash that leaves only *whole*
+  pages of different ages: the transfer table above (all four outcomes
+  pinned), the 60 checkpoints cut short, and the 60 kills after early pool
+  writes. They state a limit, not a guarantee: when the log arrives, the
+  expected outcome of each becomes "never a mix", and the tests change with it.
+- `Commit` on a poisoned, broken or closed database: refused with the same
+  error as every other call, the transaction left open, and a transaction that
+  committed before the failure still answers "already committed".
+- Fuzzers, 60 s each with `-parallel 2`, no failures:
+
+  ```
+  FuzzAnyCrashReopensTheDatabaseAtItsLastCheckpoint          120,385 runs   new
+  FuzzOpenNeverPanicsOnADamagedFileWithAValidChecksum        207,697 runs   new
+  FuzzOpenWithBitmapIndexesNeverPanicsWithAValidChecksum     240,343 runs   new
+  FuzzOpenNeverPanicsOnADamagedFile                            4,861 runs   unchanged
+  FuzzOpenWithBitmapIndexesNeverPanics                         7,328 runs   unchanged
+  ```
+- 25 more bugs planted by hand in the new code, one at a time, in a copy of the
+  tree. 24 made a test fail (two of those first had to be rewritten, because
+  they did not compile). Among them: `Create` not syncing the
+  directory (the new database vanished in a power cut), `Options.FS` ignored, a
+  file handle leaked when the store refuses the file, a failed fsync that did
+  not poison, a poisoned database that still took inserts, a poisoned `Close`
+  that returned `nil`, and the poison error losing its cause. One was missed:
+  `Close` skipping its own poison check gave the right answer by luck, because
+  the store below refused too. A new test now catches it (a table handle taken
+  before the failure keeps changing pages; `Close` must still say poisoned and
+  try no fsync).
+- Coverage: `db` 95.4%, `hostile` 100%, `fileio` 96.7%.
+
+**Existing tests changed by the format** (rule 9): the golden meta layout, the
+describe-meta test, two torn-page tests and an end-of-file read test in `page`,
+the oracle's independent decoder (now checks version 2, the LSNs and its own
+CRC32-C), the bit-flip test, the nodepage real-file round trip, and three
+raw-patch tests that now reseal the page so they still test the check they name.
+The 81 hostile cases now reseal every page they damage, and fail if the checksum
+is what rejected the file, so each still proves its own check. The hostile
+fuzzer's follow-up now accepts an in-use page that fails its checksum, but
+requires it to fail again after a checkpoint and reopen (the store never wrote it).
+
+**Existing tests changed by the reopen fix** (rule 9): the oracle's write guard
+flagged *any* write to a page in use at the last checkpoint. It now flags a write
+that would change that page's bytes on the disk, so `Open`'s byte-for-byte copy
+passes. Planting a copy that flips one byte makes the guard fire again, in the
+three oracle tests and in the oracle fuzzer's seeds. In
+`nodepage`, the byte-layout test's description of bytes 12..15 says "checksum"
+instead of "reserved"; the bytes it checks did not change.
+
+#### How the real ones do it
+
+Postgres stores a 16-bit checksum in each page header, mixes the block number
+into it, treats an all-zero page as new, and turns data checksums on by default
+from version 18. InnoDB uses CRC32-C by default plus the doublewrite buffer.
+SQLite has no page checksums unless you load the `cksumvfs` extension; its WAL
+frames carry their own checksums. ZFS and btrfs checksum every block.
+
+**Known limits**, each deliberate:
+
+- Rows written after the last checkpoint are lost by any crash, and a crash
+  while pages are written in place can damage the file (rule C10). `0x14` fixes
+  both with the log.
+- That damage is not always reported. A crash inside `Checkpoint`, or after
+  the pool wrote a page early, can leave a file that opens and passes `Check`
+  with some of the later changes and not the others. Only torn pages and
+  rows that disagree with their indexes are noticed. Nothing in the file says
+  "a checkpoint was in progress"; the log of `0x14` makes that unnecessary.
+- Nothing stops the pool from writing pages between checkpoints. The `kill -9`
+  test avoids it with a large pool and checks the counters; there is no option
+  that forbids it.
+- A poisoned database refuses every call made through `db` that could report
+  success. `Begin`, `Tables`, `Pool`, `CatalogHead` and `CatalogSize` return no
+  error, so they cannot refuse; `Abort` keeps answering "not supported yet". A
+  `*table.Table` taken before the failure can still change pages in memory.
+  They are never written, and `Close` still reports the poison.
+- `db` syncs the directory that holds the file on `Create` and on `Open`. A
+  file system passed in `Options.FS` is asked with `SyncDir(dir of path)`; only
+  the real one also follows a symlink to the directory that really holds the
+  file.
+
+- An all-zero page is valid, so a page wiped to zeros reads as empty. A test pins
+  this.
+- Damage that crosses an edge of the checksum field (bytes 12..15) is not covered
+  by the CRC's burst promise: 7 exact 4-byte patterns at bytes 9..16 pass
+  `Verify`. A test pins them.
+- Every `Open` rewrites every page handed out, so opening costs one pass over the
+  file (64 MB: about 15 ms more here). From `0x14` the log can make it cheaper.
+- The checksum covers the page id in the header, not the page's position. A
+  whole valid page written to the wrong place passes it; the buffer pool's header
+  id check (`ErrIDMismatch`) and the free list's own check catch that instead.
+- `Verify` checks structure; it does not read every data page. A torn data page
+  is found when something reads it.
+- Nothing repairs a torn page before `0x14`.
+- One meta page: a damaged first sector, which drives promise never happens, is
+  now caught, but the store then refuses to open.
+- The fake disk tears a write as a prefix of its sectors; a real drive can land a
+  later sector without an earlier one.
+
+---
+
 ## Layout
 
 ```
 cmd/scutedb-demo/     the runnable experiments
 internal/
   core/             PageID, RowID, shared errors
-  fileio/           File interface + OSFile
+  fileio/           File interface + OSFile, Truncate, Datasync; the FS interface and its OS implementation
   index/            Index interface
   storage/          Engine interface
   naive/            the throwaway from 0x01
-  page/             fixed-size pages, header codec, header decoder
+  page/             fixed-size pages, header codec, header decoder, CRC32-C checksum stamped on write and checked on read
   codec/            value encoding (compact) and key encoding (ordered)
   nullbits/         null bitmaps and SQL three-valued logic
   slots/            fixed-size, aligned record slots inside a page
   btree/            in-memory B+Tree: search, insert, split, range scans, delete
   nodepage/         the on-disk byte layout of a B+Tree node
-  pagestore/        page allocation, free list, meta page, checkpoints
+  pagestore/        page allocation, free list, meta page (format v2), checkpoints, poisoning after a failed fsync
   bufpool/          buffer pool: frames, pins, latches, mini-transactions, LRU / Clock / LRU-K
   disktree/         the B+Tree on disk: nodepage pages reached through the pool, coarse lock or latch crabbing
   heap/             heap file: slotted pages, stable RowIDs, forwarding slots, free space map
@@ -2807,7 +3480,9 @@ internal/
   table/            a table: heap + unique, non-unique and bitmap indexes, one maintain path, row expressions, the checker
   bitmap/           roaring bitmap: array and bitmap containers, set operations, strict Decode
   exec/             Volcano operators (SeqScan, IndexScan, BitmapAnd, Filter, Project, Limit), predicates, a small planner, Explain, Update/Delete by Where
-  db/               a database file: catalog rows behind a fixed head page, DDL, checkpoint, page accounting, Begin/Tx
+  db/               a database file: catalog rows behind a fixed head page, DDL, checkpoint, page accounting, Begin/Tx, Options.FS, poisoning
+  faultfs/          fake disk: page cache vs disk, power cuts, torn sectors, failed and gated fsync (0x13)
+  hostile/          test helper: a store on the fake disk, and page edits that keep or restamp the checksum (0x13)
 ```
 
 ## Conventions

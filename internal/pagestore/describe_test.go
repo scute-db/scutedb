@@ -91,3 +91,48 @@ func TestDescribeOfAPageThatIsNotAMetaPageSaysSo(t *testing.T) {
 		t.Errorf("describing a heap page as a meta page should say it is unreadable:\n%s", out)
 	}
 }
+
+func TestDescribeMetaShowsTheLSNBytesAndNamesADamagedChecksum(t *testing.T) {
+	disk, s := faultCreate(t)
+	defer s.Discard()
+	const redo, ckpt = uint64(0x1112131415161718), uint64(0x0102030405060708)
+	if err := s.SetRedoLSN(redo); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCkptLSN(ckpt); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.DescribeMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"0030  00 00 00 10 00 00 00 02  11 12 13 14 15 16 17 18",
+		"0040  01 02 03 04 05 06 07 08  00 00 00 00 00 00 00 00",
+		"redo LSN = " + strconv.FormatUint(redo, 10),
+		"checkpoint LSN = " + strconv.FormatUint(ckpt, 10),
+		"checksum = CRC32-C of the other 4092 bytes",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("DescribeMeta is missing %q\n%s", want, out)
+		}
+	}
+	f, err := disk.OpenExisting(faultName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt([]byte{0x5A}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	out, err = s.DescribeMeta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "checksum, but the bytes sum to") {
+		t.Errorf("DescribeMeta of a damaged meta page must say its checksum does not match:\n%s", out)
+	}
+}

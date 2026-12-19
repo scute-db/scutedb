@@ -370,6 +370,7 @@ func TestAFreeListPageMustSayWhichPageItIs(t *testing.T) {
 	at := page.Offset(s.ListPages()[0])
 	s.Discard()
 	binary.BigEndian.PutUint32(p[0:4], 999)
+	p.Seal()
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -378,7 +379,7 @@ func TestAFreeListPageMustSayWhichPageItIs(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	if _, err := Open(path); !errors.Is(err, ErrCorrupt) {
+	if _, err := Open(path); !errors.Is(err, ErrCorrupt) || errors.Is(err, page.ErrChecksum) {
 		t.Errorf("a free-list page whose header names another page was accepted: %v; "+
 			"a misdirected write would go unnoticed", err)
 	}
@@ -395,10 +396,11 @@ func TestAMetaPageThatNamesAnotherPageIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	binary.BigEndian.PutUint32(raw[0:4], 5)
+	page.Page(raw[:page.Size]).Seal()
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path); !errors.Is(err, ErrCorrupt) {
+	if _, err := Open(path); !errors.Is(err, ErrCorrupt) || errors.Is(err, page.ErrChecksum) {
 		t.Errorf("Open of a page 0 that says it is page 5 gave %v, want ErrCorrupt", err)
 	}
 }

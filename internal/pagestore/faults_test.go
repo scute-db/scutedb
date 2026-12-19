@@ -168,7 +168,9 @@ func (f *faultsFile) Size() (int64, error) {
 	return f.mf.Size()
 }
 
-func (f *faultsFile) Close() error { return f.mf.Close() }
+func (f *faultsFile) Close() error              { return f.mf.Close() }
+func (f *faultsFile) Datasync() error           { return f.Sync() }
+func (f *faultsFile) Truncate(size int64) error { return f.mf.Truncate(size) }
 
 func faultsClone(m *memFile) *memFile {
 	return &memFile{

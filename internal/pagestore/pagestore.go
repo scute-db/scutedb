@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	Version    = 1
+	Version    = 2
 	MetaPage   = core.PageID(0)
 	NoPage     = core.PageID(0)
 	ChunkPages = 16
@@ -33,7 +33,9 @@ const (
 	offNextPage   = offFreeCount + 4
 	offFilePages  = offNextPage + 4
 	offCheckpoint = offFilePages + 4
-	MetaSize      = offCheckpoint + 4 - page.HeaderSize
+	offRedoLSN    = offCheckpoint + 4
+	offCkptLSN    = offRedoLSN + 8
+	MetaSize      = offCkptLSN + 8 - page.HeaderSize
 
 	offFreeListNext  = page.HeaderSize
 	FreeListHeader   = page.HeaderSize + 4
@@ -64,6 +66,8 @@ type Meta struct {
 	NextPage     core.PageID
 	FilePages    uint32
 	Checkpoint   uint32
+	RedoLSN      uint64
+	CkptLSN      uint64
 }
 
 type Stats struct {
@@ -102,6 +106,8 @@ type Store struct {
 	root      core.PageID
 	nextPage  core.PageID
 	filePages uint32
+	redoLSN   uint64
+	ckptLSN   uint64
 
 	free     []core.PageID
 	pending  []core.PageID
@@ -119,20 +125,7 @@ func Create(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	blank, err := isBlank(f)
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	if !blank {
-		ours := hasMagic(f)
-		f.Close()
-		if ours {
-			return nil, fmt.Errorf("scutedb/pagestore: %s already holds a scutedb store; use Open", path)
-		}
-		return nil, fmt.Errorf("scutedb/pagestore: %s already holds data that is not a scutedb store", path)
-	}
-	s, err := create(page.NewFile(f))
+	s, err := createIn(f, path)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -142,6 +135,22 @@ func Create(path string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func CreateFile(f fileio.File) (*Store, error) { return createIn(f, "the file") }
+
+func createIn(f fileio.File, name string) (*Store, error) {
+	blank, err := isBlank(f)
+	if err != nil {
+		return nil, err
+	}
+	if !blank {
+		if hasMagic(f) {
+			return nil, fmt.Errorf("scutedb/pagestore: %s already holds a scutedb store; use Open", name)
+		}
+		return nil, fmt.Errorf("scutedb/pagestore: %s already holds data that is not a scutedb store", name)
+	}
+	return create(page.NewFile(f))
 }
 
 func hasMagic(f fileio.File) bool {
@@ -165,6 +174,11 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func OpenFile(f fileio.File) (*Store, error) {
+	s, _, err := openFile(f)
+	return s, err
 }
 
 func openFile(f fileio.File) (*Store, bool, error) {
@@ -237,7 +251,7 @@ func create(pf *page.File) (*Store, error) {
 }
 
 func load(pf *page.File) (*Store, error) {
-	raw, err := pf.Read(MetaPage)
+	raw, err := pf.ReadRaw(MetaPage)
 	if err != nil {
 		return nil, err
 	}
@@ -266,6 +280,8 @@ func load(pf *page.File) (*Store, error) {
 		root:      m.Root,
 		nextPage:  m.NextPage,
 		filePages: m.FilePages,
+		redoLSN:   m.RedoLSN,
+		ckptLSN:   m.CkptLSN,
 		free:      entries,
 		listPage:  lists,
 		status:    make(map[core.PageID]pageState, len(entries)+len(lists)),
@@ -280,6 +296,9 @@ func load(pf *page.File) (*Store, error) {
 		return nil, err
 	}
 
+	if err := pf.Rewrite(1, uint32(m.NextPage)); err != nil {
+		return nil, err
+	}
 	if err := pf.Write(encodeMeta(m)); err != nil {
 		return nil, err
 	}
@@ -305,6 +324,9 @@ func decodeMeta(p page.Page) (Meta, error) {
 		return m, fmt.Errorf("%w: file uses %d-byte pages, this build uses %d",
 			ErrBadPageSize, m.PageSize, page.Size)
 	}
+	if err := p.Verify(); err != nil {
+		return m, fmt.Errorf("%w: the meta page: %w", ErrCorrupt, err)
+	}
 	if p.Kind() != page.KindMeta {
 		return m, fmt.Errorf("%w: page 0 is kind %s, want meta", ErrCorrupt, p.Kind())
 	}
@@ -317,6 +339,8 @@ func decodeMeta(p page.Page) (Meta, error) {
 	m.NextPage = core.PageID(binary.BigEndian.Uint32(p[offNextPage:]))
 	m.FilePages = binary.BigEndian.Uint32(p[offFilePages:])
 	m.Checkpoint = binary.BigEndian.Uint32(p[offCheckpoint:])
+	m.RedoLSN = binary.BigEndian.Uint64(p[offRedoLSN:])
+	m.CkptLSN = binary.BigEndian.Uint64(p[offCkptLSN:])
 	return m, nil
 }
 
@@ -331,6 +355,8 @@ func encodeMeta(m Meta) page.Page {
 	binary.BigEndian.PutUint32(p[offNextPage:], uint32(m.NextPage))
 	binary.BigEndian.PutUint32(p[offFilePages:], m.FilePages)
 	binary.BigEndian.PutUint32(p[offCheckpoint:], m.Checkpoint)
+	binary.BigEndian.PutUint64(p[offRedoLSN:], m.RedoLSN)
+	binary.BigEndian.PutUint64(p[offCkptLSN:], m.CkptLSN)
 	p.SetFreeStart(uint16(page.HeaderSize + MetaSize))
 	return p
 }
@@ -366,7 +392,7 @@ func readFreeList(pf *page.File, m Meta) ([]core.PageID, []core.PageID, error) {
 				ErrCorrupt, id)
 		}
 		seen[id] = true
-		p, err := pf.Read(id)
+		p, err := readPage(pf, id)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -394,6 +420,14 @@ func readFreeList(pf *page.File, m Meta) ([]core.PageID, []core.PageID, error) {
 			ErrCorrupt, len(entries), m.FreeCount)
 	}
 	return entries, lists, nil
+}
+
+func readPage(pf *page.File, id core.PageID) (page.Page, error) {
+	p, err := pf.Read(id)
+	if errors.Is(err, page.ErrChecksum) {
+		return nil, fmt.Errorf("%w: %w", ErrCorrupt, err)
+	}
+	return p, err
 }
 
 func checkFreeSet(m Meta, entries, lists []core.PageID) error {
@@ -484,7 +518,43 @@ func (s *Store) Meta() Meta {
 	m.NextPage = s.nextPage
 	m.FilePages = s.filePages
 	m.FreeCount = uint32(len(s.free))
+	m.RedoLSN = s.redoLSN
+	m.CkptLSN = s.ckptLSN
 	return m
+}
+
+func (s *Store) RedoLSN() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.redoLSN
+}
+
+func (s *Store) CkptLSN() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ckptLSN
+}
+
+func (s *Store) SetRedoLSN(lsn uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	s.redoLSN = lsn
+	s.dirty = true
+	return nil
+}
+
+func (s *Store) SetCkptLSN(lsn uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	s.ckptLSN = lsn
+	s.dirty = true
+	return nil
 }
 
 func (s *Store) FreePages() []core.PageID {
@@ -547,7 +617,7 @@ func (s *Store) Read(id core.PageID) (page.Page, error) {
 	if err := s.owned(id); err != nil {
 		return nil, err
 	}
-	return s.pf.Read(id)
+	return readPage(s.pf, id)
 }
 
 func (s *Store) Write(p page.Page) error {
@@ -762,6 +832,8 @@ func (s *Store) checkpoint() error {
 		NextPage:     nextPage,
 		FilePages:    filePages,
 		Checkpoint:   s.durable.Checkpoint + 1,
+		RedoLSN:      s.redoLSN,
+		CkptLSN:      s.ckptLSN,
 	}
 	if err := s.pf.Write(encodeMeta(next)); err != nil {
 		return mustPoison{err}
@@ -827,7 +899,7 @@ func (s *Store) Verify() error {
 		return err
 	}
 
-	raw, err := s.pf.Read(MetaPage)
+	raw, err := s.pf.ReadRaw(MetaPage)
 	if err != nil {
 		return err
 	}

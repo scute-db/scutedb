@@ -14,7 +14,7 @@ func (s *Store) DescribeMeta() (string, error) {
 	if err := s.usable(); err != nil {
 		return "", err
 	}
-	p, err := s.pf.Read(MetaPage)
+	p, err := s.pf.ReadRaw(MetaPage)
 	if err != nil {
 		return "", err
 	}
@@ -48,7 +48,7 @@ func hexRows(p []byte, from, to int) string {
 func describeMetaPage(p page.Page) string {
 	var b strings.Builder
 	fmt.Fprint(&b, "page 0, the meta page\n\n")
-	b.WriteString(hexRows(p, 0, 64))
+	b.WriteString(hexRows(p, 0, 80))
 
 	fmt.Fprintf(&b, "\n%-9s %-26s %s\n", "offset", "bytes", "meaning")
 	fmt.Fprintln(&b, strings.Repeat("-", 76))
@@ -59,6 +59,8 @@ func describeMetaPage(p page.Page) string {
 	}
 	row(0, 4, fmt.Sprintf("page id = %d", p.ID()))
 	row(4, 1, fmt.Sprintf("kind = %d (%s)", p[4], p.Kind()))
+	row(8, 2, fmt.Sprintf("free start = %d, after the %d meta bytes", p.FreeStart(), MetaSize))
+	row(page.ChecksumOffset, 4, checksumLabel(p))
 	row(offMagic, 8, fmt.Sprintf("magic = %q, NUL-terminated", string(p[offMagic:offMagic+7])))
 
 	m, err := decodeMeta(p)
@@ -74,6 +76,8 @@ func describeMetaPage(p page.Page) string {
 	row(offNextPage, 4, fmt.Sprintf("next page to hand out = %d", m.NextPage))
 	row(offFilePages, 4, fmt.Sprintf("pages the file holds = %d (%d bytes)", m.FilePages, int(m.FilePages)*page.Size))
 	row(offCheckpoint, 4, fmt.Sprintf("checkpoint generation = %d", m.Checkpoint))
+	row(offRedoLSN, 8, fmt.Sprintf("redo LSN = %d (the log arrives in 0x14)", m.RedoLSN))
+	row(offCkptLSN, 8, fmt.Sprintf("checkpoint LSN = %d", m.CkptLSN))
 	return b.String()
 }
 
@@ -127,4 +131,11 @@ func (s *Store) Describe() string {
 	fmt.Fprintf(&b, "%-28s %s\n", "root", rootLabel(s.root))
 	fmt.Fprintf(&b, "%-28s %d\n", "checkpoint generation", s.durable.Checkpoint)
 	return b.String()
+}
+
+func checksumLabel(p page.Page) string {
+	if p.Verify() != nil {
+		return fmt.Sprintf("checksum, but the bytes sum to %08X", p.Sum())
+	}
+	return "checksum = CRC32-C of the other 4092 bytes"
 }

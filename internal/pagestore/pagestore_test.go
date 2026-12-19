@@ -84,6 +84,7 @@ func TestGoldenMetaLayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sum := hostileU32(oracleSum(raw[:page.Size]))
 	want := []struct {
 		at    int
 		bytes []byte
@@ -91,10 +92,11 @@ func TestGoldenMetaLayout(t *testing.T) {
 	}{
 		{0, []byte{0, 0, 0, 0}, "page id 0"},
 		{4, []byte{byte(page.KindMeta)}, "kind meta"},
-		{8, []byte{0, 0x38}, "free start 56 = 16 header + 40 meta"},
+		{8, []byte{0, 0x48}, "free start 72 = 16 header + 56 meta"},
 		{10, []byte{0x10, 0x00}, "free end 4096"},
+		{12, sum, "CRC32-C of bytes 0..11 and 16..4095"},
 		{16, []byte{'S', 'C', 'U', 'T', 'E', 'D', 'B', 0x00}, "magic, with no version inside it"},
-		{24, []byte{0, 0, 0, 1}, "format version 1"},
+		{24, []byte{0, 0, 0, 2}, "format version 2"},
 		{28, []byte{0, 0, 0x10, 0x00}, "page size 4096"},
 		{32, []byte{0, 0, 0, 0}, "root, none yet"},
 		{36, []byte{0, 0, 0, 0}, "free list page, none"},
@@ -102,13 +104,19 @@ func TestGoldenMetaLayout(t *testing.T) {
 		{44, []byte{0, 0, 0, 1}, "next page 1"},
 		{48, []byte{0, 0, 0, 16}, "file holds 16 pages"},
 		{52, []byte{0, 0, 0, 1}, "checkpoint generation 1"},
+		{56, make([]byte, 8), "redo LSN 0, until the log arrives"},
+		{64, make([]byte, 8), "checkpoint LSN 0, until the log arrives"},
+		{72, make([]byte, page.Size-72), "nothing else on the meta page"},
 	}
 	for _, w := range want {
 		got := raw[w.at : w.at+len(w.bytes)]
 		if !bytes.Equal(got, w.bytes) {
 			t.Errorf("bytes %d..%d are % 02X, want % 02X (%s)",
-				w.at, w.at+len(w.bytes)-1, got, w.bytes, w.what)
+				w.at, w.at+len(w.bytes)-1, got[:min(len(got), 16)], w.bytes[:min(len(w.bytes), 16)], w.what)
 		}
+	}
+	if sum[0]|sum[1]|sum[2]|sum[3] == 0 {
+		t.Error("the meta page's checksum is zero, so the golden check above proves nothing")
 	}
 }
 
@@ -664,11 +672,12 @@ func TestCorruptedMetaOnDiskIsRejectedOnOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw[4] = byte(page.KindHeap)
+	page.Page(raw[:page.Size]).Seal()
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(path); !errors.Is(err, ErrCorrupt) {
-		t.Errorf("Open of a file whose page 0 is not a meta page gave %v, want ErrCorrupt", err)
+	if _, err := Open(path); !errors.Is(err, ErrCorrupt) || errors.Is(err, page.ErrChecksum) {
+		t.Errorf("Open of a file whose page 0 is not a meta page gave %v, want ErrCorrupt from the kind check", err)
 	}
 }
 
@@ -689,7 +698,8 @@ func TestDescribeMetaDecodesWhatIsOnDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"53 43 55 54 45 44 42 00", "format version = 1", "page size = 4096", "root = page 1",
+		"53 43 55 54 45 44 42 00", "format version = 2", "page size = 4096", "root = page 1",
+		"free start = 72", "checksum = CRC32-C of the other 4092 bytes", "redo LSN = 0", "checkpoint LSN = 0",
 	} {
 		if !bytes.Contains([]byte(out), []byte(want)) {
 			t.Errorf("DescribeMeta is missing %q\n%s", want, out)

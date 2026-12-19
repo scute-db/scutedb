@@ -28,7 +28,7 @@ func (p Page) Describe() string {
 		fmt.Sprintf("free start = %d", p.FreeStart()))
 	row(offFreeEnd, 2, fmt.Sprintf("%d*256 + %d", p[10], p[11]),
 		fmt.Sprintf("free end = %d", p.FreeEnd()))
-	row(offReserved, 4, "unused until 0x13", "reserved (checksum)")
+	row(offChecksum, 4, "CRC32-C of the other 4092 bytes", p.ChecksumLabel())
 
 	fmt.Fprintf(&b, "\nfree space = %d - %d = %d bytes\n",
 		p.FreeEnd(), p.FreeStart(), p.FreeSpace())
@@ -38,4 +38,17 @@ func (p Page) Describe() string {
 			HeaderSize, int(p.FreeStart())-1, string(p[HeaderSize:p.FreeStart()]))
 	}
 	return b.String()
+}
+
+func (p Page) ChecksumLabel() string {
+	stored, sum := p.Checksum(), p.Sum()
+	switch {
+	case stored == sum:
+		return "checksum, matches the bytes"
+	case p.IsZero():
+		return "checksum 0, an all-zero page (never written)"
+	case stored == 0:
+		return fmt.Sprintf("checksum not set yet, Write stamps %08X", sum)
+	}
+	return fmt.Sprintf("checksum %08X, the bytes sum to %08X: torn or corrupt", stored, sum)
 }

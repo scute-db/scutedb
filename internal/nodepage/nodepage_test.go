@@ -222,7 +222,7 @@ func TestGoldenLeafLayout(t *testing.T) {
 		{6, []byte{0, 2}, "key count 2"},
 		{8, []byte{0, 0x20}, "free start 32 = 24 + 2 slots"},
 		{10, []byte{0x0F, 0xF0}, "free end 4080 = 4096 - 2 cells of 8"},
-		{12, []byte{0, 0, 0, 0}, "reserved"},
+		{12, []byte{0, 0, 0, 0}, "checksum, 0 until page.File.Write stamps a copy"},
 		{16, []byte{0, 0, 0, 9}, "next leaf is page 9"},
 		{20, []byte{0, 0}, "level 0"},
 		{22, []byte{0, 0}, "padding"},
@@ -321,8 +321,13 @@ func TestRoundTripThroughARealFile(t *testing.T) {
 			t.Fatalf("entry %d did not survive the round trip", i)
 		}
 	}
-	if !bytes.Equal(back.Page, leaf.Page) {
-		t.Error("the page read back is not byte-identical to the one written")
+	sealed := append(page.Page(nil), leaf.Page...)
+	sealed.Seal()
+	if !bytes.Equal(back.Page, sealed) {
+		t.Error("the page read back is not byte-identical to the one written plus its checksum")
+	}
+	if leaf.Checksum() != 0 {
+		t.Error("writing the page stamped a checksum into the caller's page")
 	}
 }
 

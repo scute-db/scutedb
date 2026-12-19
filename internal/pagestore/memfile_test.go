@@ -10,6 +10,7 @@ import (
 
 var errSyncFailed = errors.New("memfile: injected fsync failure")
 var errMemClosed = errors.New("memfile: file is closed")
+var errMemTruncate = errors.New("memfile: truncate is not modelled; use faultfs")
 
 type memWrite struct {
 	off  int64
@@ -85,6 +86,15 @@ func (m *memFile) Sync() error {
 	}
 	m.apply(nil)
 	return nil
+}
+
+func (m *memFile) Datasync() error { return m.Sync() }
+
+func (m *memFile) Truncate(int64) error {
+	if m.closed {
+		return errMemClosed
+	}
+	return errMemTruncate
 }
 
 func (m *memFile) Size() (int64, error) {
