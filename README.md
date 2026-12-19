@@ -6,10 +6,11 @@ A *scute* is one of the bony plates that make up a turtle's shell. A shell is
 made of plates; a database file is made of pages. 
 
 
-**Status:** Phases 0 and A complete. Phase B is under way: a storage manager
-allocates and recycles pages, a buffer pool keeps the hot ones in memory and is
-safe for many goroutines, and the B+Tree lives on disk, survives a restart, and
-changes through all-or-nothing mini-transactions.
+**Status:** Phases 0, A and B complete. A storage manager allocates and recycles
+pages, a buffer pool keeps the hot ones in memory and is safe for many
+goroutines, and the B+Tree lives on disk, survives a restart, changes through
+all-or-nothing mini-transactions, and lets many readers and writers in at once
+with latch crabbing.
 
 ---
 
@@ -25,6 +26,7 @@ make demo-nodepage         # decode a real B+Tree page out of a real file
 make demo-pagestore        # free lists, checkpoints, and twenty kill -9 restarts
 make demo-bufpool          # LRU vs LRU-K under a scan, and a disk B+Tree that survives a restart
 make demo-latch            # a deadlock caught and released, lock order, lock striping
+make demo-crabbing         # coarse lock vs latch crabbing at 1/2/4/8 goroutines
 ```
 
 ---
@@ -35,7 +37,7 @@ make demo-latch            # a deadlock caught and released, lock order, lock st
 |-------|------|--------|
 | **0** | Foundations — interfaces, the naive database, pages | **done** |
 | **A** | Bytes & the B+Tree | **done** |
-| B | Persistence — storage manager, buffer pool, locking | **in progress** |
+| **B** | Persistence — storage manager, buffer pool, locking | **done** |
 | C | A real data store — schema, rows, indexes | |
 | D | Transactions — WAL, recovery, 2PL, MVCC | |
 | E | Beyond — LSM engine, Raft, server, query planner | |
@@ -1523,6 +1525,198 @@ plain data race: 33 reports. The detector also costs time: TIMING.
 
 Run it: `make demo-latch`.
 
+### `0x0D` Latch crabbing
+
+In `0x0C` each tree had one lock. Readers shared it; a writer had the whole tree
+to itself. Now a tree can also run without that lock: each operation latches only
+the pages it walks through, and lets go of them as it goes down.
+
+In short: hold the parent until the child is latched, take write latches only
+where a change can happen, start again carefully when a leaf is full, let scans
+walk right along the leaves (nothing ever merges), and do one tree operation per
+mini-transaction.
+
+`CreateWith(pool, disktree.Options{Concurrency: disktree.Crabbing})` and
+`OpenWith` turn it on; `Create` and `Open` still make a `Coarse` (`0x0C`) tree.
+
+**Hand over hand.** A **latch** is a short lock on one page in memory (`0x0C`).
+**Latch crabbing** (or *lock coupling*) moves down the tree like a crab: one claw
+holds while the other reaches. A goroutine latches the child **before** it lets go
+of the parent, so no split can slip in between and move its key elsewhere.
+
+```
+Get(k), height 3              held after the step
+  R-latch root                 [root]
+  R-latch child               [root, child]
+  let go of root               [child]
+  R-latch leaf                 [child, leaf]
+  let go of child              [leaf]
+  read k, let go of leaf       []
+```
+
+**Optimistic, then pessimistic.** Most inserts fit in their leaf, so `Put` first
+takes cheap read latches down and a write latch only on the leaf (level 0). A leaf
+root gets the write latch at once. `sync.RWMutex` cannot turn a read latch into a
+write latch, so after taking any latch the code checks the page's kind and level
+again: the root can stop being a leaf while a `Put` waits for it.
+
+```
+optimistic Put(k)                       pessimistic Put(k)  (only if the leaf was full)
+  R root                                  W root      safe? let go of everything above
+  R level 1, let go of root               W level 1   safe? let go of the root
+  W leaf, let go of level 1               W leaf      safe? insert, done
+  fits? insert, commit, done              full: split with the latches held, all its
+  full? let go, start again  -------->    pages (old and new) in ONE mini-transaction
+```
+
+A node is **safe** when a change below it cannot make it split:
+
+```
+node      safe when                                  why
+leaf      the new entry fits (or the key is there)   then the leaf itself will not split
+internal  FreeSpace >= 1008 bytes                    a child split pushes up one separator,
+(root     = EntrySize(MaxKeySize)                    and it can be as long as the longest
+too)      = 4 slot + 1000 key + 4 child id           key allowed
+```
+
+A parent with 600 free bytes looks roomy for a 20-byte key, but a leaf split may
+push up a 1000-byte separator. `Delete` is optimistic only: nothing merges.
+
+**Scans move right.** A scan holds no latch or pin between `Next` calls (C3). To
+refill, it latches the leaf it read last, takes keys greater than its last key, and
+follows the leaf's next pointer, one leaf latch at a time. This is the B-link
+**move right** idea. It is safe here because of **no merges**: a split keeps the
+lower half in place and moves the upper half to a **new right sibling**, so every
+key above the last one is in this leaf or to its right; data changes never free a
+page, so the remembered page id still names this tree's leaf; only the root
+changes kind, and if the remembered page is no longer a leaf, the scan descends
+again from the root by its last key. With merges, keys could move **left**, past
+the scan. A crabbing scan ends only when a refill finds nothing new, so it also
+sees keys added after the last leaf it read; a coarse scan stops at the last leaf.
+
+**No deadlock.** Latches are always taken top-down, and leaves left to right; a
+scan holds one leaf at a time. A test records every latch of 4,000 mixed
+operations (33,830 latches) and fails if one is taken at or above a level already
+held, or with nothing held unless it is the root (or a leaf, for a scan).
+
+**One tree operation per mini-transaction.** A mini-transaction (MTR, `0x0C`)
+keeps its write latches until `Commit`, so a second `PutMTR` in the same MTR would
+start at the root while holding the first one's leaf: a latch taken bottom-up.
+One reader closes the cycle:
+
+```
+MTR m:   PutMTR(k1)   leaf A write-latched until Commit
+Get(k0): read-latches the root, waits for leaf A
+MTR m:   PutMTR(k2)   a split needs W root, waits for the Get  -> deadlock
+```
+
+So in crabbing mode `PutMTR` and `DeleteMTR` first ask the MTR how many pages it
+latches (`MTR.Latches()`, new in `bufpool`) and, if any, refuse with
+`ErrMTRHoldsLatches` before touching a page. That also covers latches the caller
+took itself (rule C4: never enter a tree holding other latches). Pages the caller
+only **pinned** (`m.Fetch`, no latch) are fine: when the tree latched such a page
+and lets go of it unchanged (a full leaf before the restart, a delete that found
+nothing), the new `MTR.Unlatch` hands back only the latch, and the caller keeps its
+pin and its frame. `Coarse` still allows many calls per MTR: its MTR holds the tree
+lock until `Commit`.
+
+**Sizing the pool.** `Fetch` never waits for a free frame (`ErrNoFreeFrame`,
+`0x0C`), so the pool must cover everything pinned at one moment. A `Get`, a scan
+refill, `Validate` or an optimistic `Put`/`Delete` pins at most 2 frames (parent
+and child during the hand-over). A pessimistic `Put` on a tree of height h pins at
+most `MinFrames(h)` = 2h+1: h latched pages on the path plus h+1 new pages when the
+split reaches the root. So:
+
+```
+frames >= writers x (2h + 1) + readers x 2   (+ pages the callers' MTRs pinned)
+```
+
+It is a safe bound, not a tight one (two writers that both keep the root take
+turns). The `0x0C` stress rule, goroutines x (h + 3), is too small for crabbing
+once h > 2. A test runs every operation but a split through exactly 2 frames on a
+height-3 tree, and shows a `Get` through 1 frame and a leaf split through 2 fail
+with `ErrNoFreeFrame`. The stress tests size their pools by the rule and check the
+final height: 8 writers and 4 readers up to height 5 get 96 frames.
+
+**What real engines go further with.** Lehman and Yao's **B-link tree** (1981)
+gives **every** node a right-link and a **high key** (the largest key it may hold).
+A reader whose key is above a node's high key knows the node split under it and
+follows the right-link, so it needs no coupling. ScuteDB has right-links only on
+leaves and no high keys: scans can move right, but a point lookup cannot tell its
+key moved away, so descents must couple.
+
+- **Postgres** (`nbtree`) is a Lehman–Yao tree. It holds one page lock at a time
+  while descending and moves right when a split got there first. It never merges
+  half-full pages; VACUUM deletes only empty ones, in two careful stages.
+- **InnoDB** has one rw-latch per index plus a latch per page. A change that may
+  split takes the index latch in **SX** mode (MySQL 5.7+): readers still pass, one
+  structure change at a time (before 5.7, **X**, like our `Coarse` writer). Its
+  mini-transactions also keep page latches until commit, and it merges pages.
+- **SQLite** lets one writer change a file at a time, so its B-tree needs no
+  crabbing; in WAL mode readers keep reading a snapshot meanwhile.
+
+**Benchmark.** `make demo-crabbing` on this 10-CPU laptop (Apple M1 Pro), shared
+with other jobs (load average 4 to 5 during the run). Thousands of operations per
+second, best of 3, a fresh tree of 100,000 8-byte keys (height 3), 400,000
+operations per cell, a pool big enough that nothing is evicted:
+
+```
+              read-heavy (95% Get)            write-heavy (80% Put)
+goroutines    coarse  crabbing  ratio         coarse  crabbing  ratio    pool only
+1               1883      1684  0.89x            765       779  1.02x         8161
+2               1491      1499  1.01x            631       939  1.49x         1738
+4                970       804  0.83x            586       560  0.96x          946
+8                801       620  0.77x            676       426  0.63x          748
+```
+
+The honest result: crabbing wins only with two writers (1.49x; an earlier run at
+load average 17 gave 1.36x), costs a little alone (a latch per level instead of one
+lock), and **loses** from 4 goroutines on. The last column says why: the pool
+alone, doing the 3 `Fetch`+`Unpin` pairs one `Get` costs, falls from 8.2 to 0.75
+million a second once goroutines share its one mutex (`0x0C`). Removing the tree
+lock moved the queue into the pool; Postgres avoids it with an atomic pin count per
+buffer and a clock sweep. `go test -bench CoarseVsCrabbing` gives the same shape
+(write-heavy, 2 goroutines: 2,153 ns per op coarse, 1,397 crabbing).
+
+**How strong are the tests?** 51 existing `disktree` tests and both fuzz targets
+run in **both** modes; tests of the coarse split's re-read checks, of several tree
+calls in one MTR, or of write-through pools stay coarse-only. 34 new tests, among
+them: 8 writers putting 4,800 keys into shared leaves while 4 readers run `Get`s
+and scans that check every key written before they started; a deadlock watchdog
+(12 goroutines, 18,000 mixed operations); a second `PutMTR` or `DeleteMTR` refused
+while a `Get`, `Validate` or scan is parked on the MTR's leaf; a `PutMTR` whose
+caller only pinned the full leaf, checked at the restart while a `Get` reads that
+leaf. Hooks, never sleeps, force the interleavings.
+
+The package takes 9 s (`go test -cover`, measured at load average above 20);
+coverage 97.0%, `bufpool` 99.9%. 32 planted bugs, all caught. The first 13: parent
+let go before the child is latched; the safe rule at `> 1008`, or sized by the new
+key; ancestors never let go; no kind re-check on the root; a level check of `>`
+instead of `!=`; a scan trusting its old page, or stopping at the last leaf; a read
+latch where a write latch belongs; no self-loop guard; the leaf kept latched into
+the pessimistic pass; `Validate` without the root latch; crabbing allowed on a
+write-through pool. The review added 19 more, among them: the caller's pinned leaf
+kept write-latched into the restart (the original bug); no refusal of a second
+`PutMTR` or `DeleteMTR`; `Unlatch` that keeps the latch or lets go of a changed
+page; a caller's pin dropped; the root kept after it split; a refill that forgets
+or misplaces its last leaf; a split plan that climbs past its path and panics.
+
+**Known limits:**
+
+- Crabbing refuses a write-through pool (`ErrBadOptions`). A write-through `Unpin`
+  writes the page under its read latch, and crabbing unpins a parent while it holds
+  a child: a latch taken bottom-up.
+- One tree operation per MTR in crabbing mode (`ErrMTRHoldsLatches`). Changing
+  several keys of one tree atomically needs a `Coarse` tree for now.
+- Every operation passes the root latch, and the pool has one replacer mutex.
+- `Validate` in crabbing mode holds the root's read latch for its whole walk, so
+  every split waits for it (a pessimistic pass starts with a write latch on the
+  root).
+- A scan is not a snapshot. It sees keys added ahead of it and misses keys added
+  behind it.
+
+Run it: `make demo-crabbing`.
+
 ---
 
 ## Layout
@@ -1543,7 +1737,7 @@ internal/
   nodepage/         the on-disk byte layout of a B+Tree node
   pagestore/        page allocation, free list, meta page, checkpoints
   bufpool/          buffer pool: frames, pins, latches, mini-transactions, LRU / Clock / LRU-K
-  disktree/         the B+Tree on disk: nodepage pages reached through the pool
+  disktree/         the B+Tree on disk: nodepage pages reached through the pool, coarse lock or latch crabbing
   latch/            lock striping, ordered locking, a cancellable mutex
 ```
 

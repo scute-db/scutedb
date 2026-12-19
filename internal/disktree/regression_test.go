@@ -344,82 +344,84 @@ func TestOneFailedWriteThroughDuringASplitDoesNotLeaveTheLiveTreeHalfSplit(t *te
 }
 
 func TestASplitCutShortByAFailedReadOrWriteLeavesTheTreeUnchanged(t *testing.T) {
-	undone := 0
-	for _, frames := range []int{3, 4} {
-		for _, preload := range []int{200, 400} {
-			for _, writes := range []bool{false, true} {
-				for at := 1; at <= 8; at++ {
-					mem := bufpool.NewMemSource()
-					src := &armedSource{inner: mem, failWrites: writes, failAt: at}
-					tr, root, err := Create(newPool(t, src, frames, bufpool.LRU, bufpool.WriteBack))
-					if err != nil {
-						t.Fatal(err)
-					}
-					x := NewIndex(tr)
-					model := map[string]core.RowID{}
-					for i := 0; i < preload; i++ {
-						mustPut(t, tr, k8(i*2), ridOf(i))
-						model[string(k8(i*2))] = ridOf(i)
-					}
-					pages := mem.Len()
-					src.armed = true
-					var failed []byte
-					var failedRID core.RowID
-					for i := 0; i < preload && failed == nil; i++ {
-						k := k8(i*2 + 1)
-						if err := tr.Put(k, ridOf(i)); err != nil {
-							if !errors.Is(err, errInjected) {
-								t.Fatalf("Put gave %v", err)
-							}
-							failed, failedRID = k, ridOf(i)
-							break
+	eachMode(t, func(t *testing.T, o Options) {
+		undone := 0
+		for _, frames := range []int{3, 4} {
+			for _, preload := range []int{200, 400} {
+				for _, writes := range []bool{false, true} {
+					for at := 1; at <= 8; at++ {
+						mem := bufpool.NewMemSource()
+						src := &armedSource{inner: mem, failWrites: writes, failAt: at}
+						tr, root, err := CreateWith(newPool(t, src, frames, bufpool.LRU, bufpool.WriteBack), o)
+						if err != nil {
+							t.Fatal(err)
 						}
-						model[string(k)] = ridOf(i)
-						pages = mem.Len()
+						x := NewIndex(tr)
+						model := map[string]core.RowID{}
+						for i := 0; i < preload; i++ {
+							mustPut(t, tr, k8(i*2), ridOf(i))
+							model[string(k8(i*2))] = ridOf(i)
+						}
+						pages := mem.Len()
+						src.armed = true
+						var failed []byte
+						var failedRID core.RowID
+						for i := 0; i < preload && failed == nil; i++ {
+							k := k8(i*2 + 1)
+							if err := tr.Put(k, ridOf(i)); err != nil {
+								if !errors.Is(err, errInjected) {
+									t.Fatalf("Put gave %v", err)
+								}
+								failed, failedRID = k, ridOf(i)
+								break
+							}
+							model[string(k)] = ridOf(i)
+							pages = mem.Len()
+						}
+						src.armed, src.live = false, false
+						if failed == nil {
+							continue
+						}
+						undone++
+						noPins(t, tr, "the failed Put")
+						if mem.Len() != pages {
+							t.Fatalf("frames %d, preload %d, writes %v, at %d: the undone split left %d pages allocated",
+								frames, preload, writes, at, mem.Len()-pages)
+						}
+						if _, ok, err := tr.Get(failed); ok || err != nil {
+							t.Fatalf("the undone split's key is present: %v %v", ok, err)
+						}
+						if _, err := tr.measure(); err != nil {
+							t.Fatalf("frames %d, preload %d, writes %v, at %d: the tree is not whole after a failed split: %v",
+								frames, preload, writes, at, err)
+						}
+						checkModel(t, tr, model)
+						mustPut(t, tr, failed, failedRID)
+						model[string(failed)] = failedRID
+						s := mustValidate(t, tr)
+						if s.Pages() != mem.Len() {
+							t.Fatalf("frames %d, preload %d, writes %v, at %d: the tree owns %d pages, the source holds %d",
+								frames, preload, writes, at, s.Pages(), mem.Len())
+						}
+						checkModel(t, tr, model)
+						if err := x.Close(); err != nil {
+							t.Fatal(err)
+						}
+						again, err := OpenWith(newPool(t, mem, 4, bufpool.LRU, bufpool.WriteBack), root, o)
+						if err != nil {
+							t.Fatal(err)
+						}
+						mustValidate(t, again)
+						checkModel(t, again, model)
 					}
-					src.armed, src.live = false, false
-					if failed == nil {
-						continue
-					}
-					undone++
-					noPins(t, tr, "the failed Put")
-					if mem.Len() != pages {
-						t.Fatalf("frames %d, preload %d, writes %v, at %d: the undone split left %d pages allocated",
-							frames, preload, writes, at, mem.Len()-pages)
-					}
-					if _, ok, err := tr.Get(failed); ok || err != nil {
-						t.Fatalf("the undone split's key is present: %v %v", ok, err)
-					}
-					if _, err := tr.measure(); err != nil {
-						t.Fatalf("frames %d, preload %d, writes %v, at %d: the tree is not whole after a failed split: %v",
-							frames, preload, writes, at, err)
-					}
-					checkModel(t, tr, model)
-					mustPut(t, tr, failed, failedRID)
-					model[string(failed)] = failedRID
-					s := mustValidate(t, tr)
-					if s.Pages() != mem.Len() {
-						t.Fatalf("frames %d, preload %d, writes %v, at %d: the tree owns %d pages, the source holds %d",
-							frames, preload, writes, at, s.Pages(), mem.Len())
-					}
-					checkModel(t, tr, model)
-					if err := x.Close(); err != nil {
-						t.Fatal(err)
-					}
-					again, err := Open(newPool(t, mem, 4, bufpool.LRU, bufpool.WriteBack), root)
-					if err != nil {
-						t.Fatal(err)
-					}
-					mustValidate(t, again)
-					checkModel(t, again, model)
 				}
 			}
 		}
-	}
-	if undone == 0 {
-		t.Fatal("no split was ever cut short; the test injected nothing")
-	}
-	t.Logf("%d failed splits were undone", undone)
+		if undone == 0 {
+			t.Fatal("no split was ever cut short; the test injected nothing")
+		}
+		t.Logf("%d failed splits were undone", undone)
+	})
 }
 
 type failedSplit struct {
@@ -427,14 +429,15 @@ type failedSplit struct {
 	mem   *bufpool.MemSource
 	root  core.PageID
 	model map[string]core.RowID
+	opts  Options
 }
 
-func cutShortSplit(t *testing.T) failedSplit {
+func cutShortSplit(t *testing.T, o Options) failedSplit {
 	t.Helper()
 	for at := 1; at <= 24; at++ {
 		mem := bufpool.NewMemSource()
 		src := &armedSource{inner: mem, failAt: (at + 1) / 2, failWrites: at%2 == 0}
-		tr, root, err := Create(newPool(t, src, 3, bufpool.LRU, bufpool.WriteBack))
+		tr, root, err := CreateWith(newPool(t, src, 3, bufpool.LRU, bufpool.WriteBack), o)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -448,7 +451,7 @@ func cutShortSplit(t *testing.T) failedSplit {
 			k := k8(i*2 + 1)
 			if err := tr.Put(k, ridOf(i)); err != nil {
 				src.armed, src.live = false, false
-				return failedSplit{tr: tr, mem: mem, root: root, model: model}
+				return failedSplit{tr: tr, mem: mem, root: root, model: model, opts: o}
 			}
 			model[string(k)] = ridOf(i)
 		}
@@ -468,41 +471,43 @@ func everyThird(model map[string]core.RowID) [][]byte {
 }
 
 func TestTheFirstChangeAfterAFailedSplitSeesTheTreeExactlyAsItWasBefore(t *testing.T) {
-	for _, first := range []string{"Put", "Delete", "Validate", "Close"} {
-		w := cutShortSplit(t)
-		if _, err := w.tr.measure(); err != nil {
-			t.Fatalf("%s: a failed split must leave the tree whole, it checks as %v", first, err)
-		}
-		switch first {
-		case "Put":
-			for _, k := range everyThird(w.model) {
-				mustPut(t, w.tr, k, ridOf(9999))
-				w.model[string(k)] = ridOf(9999)
+	eachMode(t, func(t *testing.T, o Options) {
+		for _, first := range []string{"Put", "Delete", "Validate", "Close"} {
+			w := cutShortSplit(t, o)
+			if _, err := w.tr.measure(); err != nil {
+				t.Fatalf("%s: a failed split must leave the tree whole, it checks as %v", first, err)
 			}
-		case "Delete":
-			for _, k := range everyThird(w.model) {
-				if ok, err := w.tr.Delete(k); !ok || err != nil {
-					t.Fatalf("Delete(% 02X) = %v %v", k, ok, err)
+			switch first {
+			case "Put":
+				for _, k := range everyThird(w.model) {
+					mustPut(t, w.tr, k, ridOf(9999))
+					w.model[string(k)] = ridOf(9999)
 				}
-				delete(w.model, string(k))
+			case "Delete":
+				for _, k := range everyThird(w.model) {
+					if ok, err := w.tr.Delete(k); !ok || err != nil {
+						t.Fatalf("Delete(% 02X) = %v %v", k, ok, err)
+					}
+					delete(w.model, string(k))
+				}
+			case "Validate":
+				mustValidate(t, w.tr)
+			case "Close":
+				if err := NewIndex(w.tr).Close(); err != nil {
+					t.Fatal(err)
+				}
+				again, err := OpenWith(newPool(t, w.mem, 4, bufpool.LRU, bufpool.WriteBack), w.root, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mustValidate(t, again)
+				checkModel(t, again, w.model)
 			}
-		case "Validate":
-			mustValidate(t, w.tr)
-		case "Close":
-			if err := NewIndex(w.tr).Close(); err != nil {
-				t.Fatal(err)
+			s := mustValidate(t, w.tr)
+			if s.Pages() != w.mem.Len() {
+				t.Fatalf("%s: the tree owns %d pages, the source holds %d", first, s.Pages(), w.mem.Len())
 			}
-			again, err := Open(newPool(t, w.mem, 4, bufpool.LRU, bufpool.WriteBack), w.root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			mustValidate(t, again)
-			checkModel(t, again, w.model)
+			checkModel(t, w.tr, w.model)
 		}
-		s := mustValidate(t, w.tr)
-		if s.Pages() != w.mem.Len() {
-			t.Fatalf("%s: the tree owns %d pages, the source holds %d", first, s.Pages(), w.mem.Len())
-		}
-		checkModel(t, w.tr, w.model)
-	}
+	})
 }

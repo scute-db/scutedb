@@ -23,64 +23,68 @@ func verifiedNow(t *testing.T, p *bufpool.Pool, id core.PageID) bool {
 }
 
 func TestThePageCreateWritesIsTrustedWithoutCheckingItAgain(t *testing.T) {
-	tr, _ := newTree(t, 2)
-	if !verifiedNow(t, tr.Pool(), tr.Root()) {
-		t.Fatal("the root Create formatted is not marked verified")
-	}
+	eachMode(t, func(t *testing.T, o Options) {
+		tr, _ := newTreeIn(t, o, 2)
+		if !verifiedNow(t, tr.Pool(), tr.Root()) {
+			t.Fatal("the root Create formatted is not marked verified")
+		}
+	})
 }
 
 func TestAPageIsCheckedOnceAfterItIsReadAndThenTrusted(t *testing.T) {
-	src := bufpool.NewMemSource()
-	tr, root, err := Create(newPool(t, src, 8, bufpool.LRU, bufpool.WriteBack))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 600; i++ {
-		mustPut(t, tr, k8(i), ridOf(i))
-	}
-	if err := tr.Pool().FlushAll(); err != nil {
-		t.Fatal(err)
-	}
-	for _, check := range []string{"Get", "Validate"} {
-		again, err := Open(newPool(t, src, 8, bufpool.LRU, bufpool.WriteBack), root)
+	eachMode(t, func(t *testing.T, o Options) {
+		src := bufpool.NewMemSource()
+		tr, root, err := CreateWith(newPool(t, src, 8, bufpool.LRU, bufpool.WriteBack), o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 600; i++ {
+			mustPut(t, tr, k8(i), ridOf(i))
+		}
+		if err := tr.Pool().FlushAll(); err != nil {
+			t.Fatal(err)
+		}
+		for _, check := range []string{"Get", "Validate"} {
+			again, err := OpenWith(newPool(t, src, 8, bufpool.LRU, bufpool.WriteBack), root, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaf := leafOf(t, again, k8(599))
+			if check == "Validate" {
+				again, err = OpenWith(newPool(t, src, 8, bufpool.LRU, bufpool.WriteBack), root, o)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mustValidate(t, again)
+			}
+			if !verifiedNow(t, again.Pool(), leaf) {
+				t.Fatalf("after %s read the leaf from the source it is not marked verified", check)
+			}
+		}
+		again, err := OpenWith(newPool(t, src, 8, bufpool.LRU, bufpool.WriteBack), root, o)
 		if err != nil {
 			t.Fatal(err)
 		}
 		leaf := leafOf(t, again, k8(599))
-		if check == "Validate" {
-			again, err = Open(newPool(t, src, 8, bufpool.LRU, bufpool.WriteBack), root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			mustValidate(t, again)
+		f, err := again.Pool().Fetch(leaf)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !verifiedNow(t, again.Pool(), leaf) {
-			t.Fatalf("after %s read the leaf from the source it is not marked verified", check)
+		n, err := nodepage.Load(f.Page())
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	again, err := Open(newPool(t, src, 8, bufpool.LRU, bufpool.WriteBack), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leaf := leafOf(t, again, k8(599))
-	f, err := again.Pool().Fetch(leaf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n, err := nodepage.Load(f.Page())
-	if err != nil {
-		t.Fatal(err)
-	}
-	n.SetFreeEnd(n.FreeEnd() - 1)
-	if err := n.Validate(); err == nil {
-		t.Fatal("the damaged node still validates")
-	}
-	if err := again.Pool().Unpin(f, false); err != nil {
-		t.Fatal(err)
-	}
-	if rid, ok, err := again.Get(k8(599)); err != nil || !ok || rid != ridOf(599) {
-		t.Fatalf("Get through a page already checked since it was read gave %+v %v %v; a cache hit must not check it again", rid, ok, err)
-	}
+		n.SetFreeEnd(n.FreeEnd() - 1)
+		if err := n.Validate(); err == nil {
+			t.Fatal("the damaged node still validates")
+		}
+		if err := again.Pool().Unpin(f, false); err != nil {
+			t.Fatal(err)
+		}
+		if rid, ok, err := again.Get(k8(599)); err != nil || !ok || rid != ridOf(599) {
+			t.Fatalf("Get through a page already checked since it was read gave %+v %v %v; a cache hit must not check it again", rid, ok, err)
+		}
+	})
 }
 
 func TestAPutThatFitsTouchesOnlyItsPathAndAllocatesNothing(t *testing.T) {

@@ -87,3 +87,6 @@ demo-bufpool:
 
 demo-latch:
 	go run ./cmd/scutedb-demo latch
+
+demo-crabbing:
+	go run ./cmd/scutedb-demo crabbing
