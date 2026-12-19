@@ -73,8 +73,8 @@ func TestAddIndexRefusesDuplicatesAndGivesBackItsPages(t *testing.T) {
 		want error
 	}{
 		{indexDef(t, w.t, "primary", true, catalog.BTree, "code"), catalog.ErrDuplicateName},
-		{indexDef(t, w.t, "nu", false, catalog.BTree, "code"), ErrUnsupported},
-		{indexDef(t, w.t, "bm", false, catalog.Bitmap, "code"), ErrUnsupported},
+		{indexDef(t, w.t, "ubm", true, catalog.Bitmap, "code"), ErrUnsupported},
+		{catalog.IndexDef{Name: "nokind", Kind: 0, Columns: []uint16{1}}, ErrUnsupported},
 		{catalog.IndexDef{Name: "x", Unique: true, Kind: catalog.BTree, Columns: []uint16{77}}, ErrBadDef},
 		{catalog.IndexDef{Name: "p2", Unique: true, Primary: true, Kind: catalog.BTree, Columns: []uint16{1}}, ErrBadDef},
 	} {

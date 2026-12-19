@@ -129,9 +129,6 @@ func (d *DB) CreateIndex(tableName string, spec catalog.IndexSpec) error {
 	if err := d.usable(); err != nil {
 		return err
 	}
-	if spec.Kind == catalog.Bitmap || (spec.Kind == catalog.BTree && !spec.Unique) {
-		return fmt.Errorf("%w: index %q is a %s index with unique=%v", table.ErrUnsupported, spec.Name, spec.Kind, spec.Unique)
-	}
 	t, def, err := d.lookup(tableName)
 	if err != nil {
 		return err
@@ -143,7 +140,9 @@ func (d *DB) CreateIndex(tableName string, spec catalog.IndexSpec) error {
 	if ixd, err = t.AddIndex(nil, ixd); err != nil {
 		return d.restore(d.settle(err), false)
 	}
-	err = d.cat.SetIndexRoot(def.Name, ixd.Name, ixd.Root)
+	if ixd.Kind != catalog.Bitmap {
+		err = d.cat.SetIndexRoot(def.Name, ixd.Name, ixd.Root)
+	}
 	if err == nil {
 		err = d.persist()
 	}

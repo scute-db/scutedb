@@ -108,6 +108,14 @@ func (t *Table) check() (Report, error) {
 		return Report{}, err
 	}
 	for i, ix := range t.indexes {
+		if ix.isBitmap() {
+			n, err := t.checkBits(ix, want[i])
+			if err != nil {
+				return Report{}, err
+			}
+			rep.Entries[i] = n
+			continue
+		}
 		if err := ix.tree.Validate(); err != nil {
 			return Report{}, fmt.Errorf("scutedb/table: index %q of %q: %w", ix.def.Name, t.def.Name, err)
 		}
@@ -138,18 +146,57 @@ func (t *Table) checkEntries(ix *index, want map[string]core.RowID) (int, error)
 	if err := it.Err(); err != nil {
 		return 0, err
 	}
-	if len(want) > 0 {
-		missing := make([]core.RowID, 0, len(want))
-		for _, rid := range want {
-			missing = append(missing, rid)
-		}
-		sort.Slice(missing, func(i, j int) bool {
-			if missing[i].Page != missing[j].Page {
-				return missing[i].Page < missing[j].Page
-			}
-			return missing[i].Slot < missing[j].Slot
-		})
-		return 0, fmt.Errorf("%w: row %v has no entry in index %q (%d rows lack one)", ErrInconsistent, missing[0], ix.def.Name, len(missing))
+	return n, missing(ix, want)
+}
+
+func (t *Table) checkBits(ix *index, want map[string]core.RowID) (int, error) {
+	values := make([]string, 0, len(ix.bits))
+	for k := range ix.bits {
+		values = append(values, k)
 	}
-	return n, nil
+	sort.Strings(values)
+	n := 0
+	for _, k := range values {
+		b := ix.bits[k]
+		if b.IsEmpty() {
+			return 0, fmt.Errorf("%w: bitmap index %q keeps an empty bitmap for key %x", ErrInconsistent, ix.def.Name, k)
+		}
+		var bad error
+		b.ForEach(func(v uint64) bool {
+			rid, err := RowAt(v)
+			if err != nil {
+				bad = fmt.Errorf("index %q: %w", ix.def.Name, err)
+				return false
+			}
+			e := string(entry([]byte(k), rid))
+			if _, ok := want[e]; !ok {
+				bad = fmt.Errorf("%w: index %q has an entry for row %v, which is not a live row with that key", ErrInconsistent, ix.def.Name, rid)
+				return false
+			}
+			delete(want, e)
+			n++
+			return true
+		})
+		if bad != nil {
+			return 0, bad
+		}
+	}
+	return n, missing(ix, want)
+}
+
+func missing(ix *index, want map[string]core.RowID) error {
+	if len(want) > 0 {
+		lack := make([]core.RowID, 0, len(want))
+		for _, rid := range want {
+			lack = append(lack, rid)
+		}
+		sort.Slice(lack, func(i, j int) bool {
+			if lack[i].Page != lack[j].Page {
+				return lack[i].Page < lack[j].Page
+			}
+			return lack[i].Slot < lack[j].Slot
+		})
+		return fmt.Errorf("%w: row %v has no entry in index %q (%d rows lack one)", ErrInconsistent, lack[0], ix.def.Name, len(lack))
+	}
+	return nil
 }

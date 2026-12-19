@@ -34,6 +34,9 @@ func (t *Table) GetBy(ctx *Ctx, name string, key []record.Value) (Row, error) {
 	if err != nil {
 		return Row{}, err
 	}
+	if !ix.def.Unique {
+		return Row{}, fmt.Errorf("%w: GetBy needs a unique index, %q is not; use Lookup", ErrNotUnique, ix.def.Name)
+	}
 	k, err := ix.encode(key)
 	if err != nil {
 		return Row{}, err
@@ -53,6 +56,8 @@ type Iterator struct {
 	ix   *index
 	tree *disktree.Iterator
 	heap storage.Iterator
+	bits *bitScan
+	sel  *selection
 	row  Row
 	key  []byte
 	err  error
@@ -104,7 +109,34 @@ func (t *Table) IndexScan(ctx *Ctx, name string, from, to []record.Value) (*Iter
 	if err != nil {
 		return nil, err
 	}
-	return &Iterator{t: t, ix: ix, tree: ix.tree.Scan(lo, hi)}, nil
+	return t.scanIndex(ix, lo, hi, false), nil
+}
+
+func (t *Table) scanIndex(ix *index, lo, hi []byte, exact bool) *Iterator {
+	if ix.isBitmap() {
+		return &Iterator{t: t, ix: ix, bits: &bitScan{lo: lo, hi: hi, exact: exact, cur: string(lo), inValue: exact}}
+	}
+	return &Iterator{t: t, ix: ix, tree: ix.tree.Scan(lo, hi)}
+}
+
+func (t *Table) Lookup(ctx *Ctx, name string, key []record.Value) (*Iterator, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.usable(); err != nil {
+		return nil, err
+	}
+	ix, err := t.find(name)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) == 0 {
+		return nil, fmt.Errorf("%w: Lookup on index %q needs at least one value", ErrBadKey, ix.def.Name)
+	}
+	lo, err := ix.bound(key)
+	if err != nil {
+		return nil, err
+	}
+	return t.scanIndex(ix, lo, successor(lo), len(key) == len(ix.types)), nil
 }
 
 func (it *Iterator) fail(err error) bool {
@@ -121,6 +153,12 @@ func (it *Iterator) Next() bool {
 	defer it.t.mu.RUnlock()
 	if err := it.t.usable(); err != nil {
 		return it.fail(err)
+	}
+	if it.sel != nil {
+		return it.nextSelected()
+	}
+	if it.bits != nil {
+		return it.nextBit()
 	}
 	if it.ix != nil {
 		return it.nextEntry()
@@ -179,5 +217,8 @@ func (it *Iterator) Close() error {
 	if it.tree != nil {
 		return it.tree.Close()
 	}
-	return it.heap.Close()
+	if it.heap != nil {
+		return it.heap.Close()
+	}
+	return nil
 }

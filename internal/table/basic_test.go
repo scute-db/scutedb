@@ -512,8 +512,10 @@ func TestCreateAndOpenRefuseBadDefinitions(t *testing.T) {
 		edit(&d)
 		return d
 	}
-	nonUnique := bad(func(d *catalog.TableDef) { d.Indexes[1].Unique = false })
-	bitmap := bad(func(d *catalog.TableDef) { d.Indexes[1].Kind = catalog.Bitmap; d.Indexes[1].Unique = false })
+	uniqueBitmap := bad(func(d *catalog.TableDef) { d.Indexes[1].Kind = catalog.Bitmap })
+	bitmapPrimary := bad(func(d *catalog.TableDef) { d.Indexes[0].Kind = catalog.Bitmap; d.Indexes[0].Unique = false })
+	nonUniquePrimary := bad(func(d *catalog.TableDef) { d.Indexes[0].Unique = false })
+	noKind := bad(func(d *catalog.TableDef) { d.Indexes[1].Kind = 0 })
 	noCols := bad(func(d *catalog.TableDef) { d.Indexes[1].Columns = nil })
 	unknown := bad(func(d *catalog.TableDef) { d.Indexes[1].Columns = []uint16{99} })
 	noPrimary := bad(func(d *catalog.TableDef) { d.Indexes = d.Indexes[1:] })
@@ -521,7 +523,8 @@ func TestCreateAndOpenRefuseBadDefinitions(t *testing.T) {
 	for _, c := range []struct {
 		def  catalog.TableDef
 		want error
-	}{{nonUnique, ErrUnsupported}, {bitmap, ErrUnsupported}, {noCols, ErrBadDef}, {unknown, ErrBadDef},
+	}{{uniqueBitmap, ErrUnsupported}, {bitmapPrimary, ErrUnsupported}, {nonUniquePrimary, ErrUnsupported},
+		{noKind, ErrUnsupported}, {noCols, ErrBadDef}, {unknown, ErrBadDef},
 		{noPrimary, ErrBadDef}, {noSchema, ErrBadDef}} {
 		live := w.src.inner.Len()
 		if _, _, err := Create(w.pool, c.def); !errors.Is(err, c.want) {

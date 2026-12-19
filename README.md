@@ -8,8 +8,8 @@ made of plates; a database file is made of pages.
 
 **Status:** Phases 0, A and B complete. Phase C is under way: rows have types and a
 byte format that survives schema changes, a catalog describes every table, a
-heap file stores rows under RowIDs that never change, and tables keep unique
-B+Tree indexes in step with their rows inside one database file.
+heap file stores rows under RowIDs that never change, and tables keep unique,
+non-unique and bitmap indexes in step with their rows inside one database file.
 
 ---
 
@@ -29,6 +29,7 @@ make demo-crabbing         # coarse lock vs latch crabbing at 1/2/4/8 goroutines
 make demo-record           # a row byte by byte, an old row under a new schema, keys that sort as bytes
 make demo-heap             # a slotted page in hex, a tombstone vs a free slot, a moved row, the FSM rebuilt
 make demo-index            # point lookup by a unique index vs a full scan over 100,000 rows
+make demo-bitmap           # low vs high cardinality: bitmap index vs B+Tree index vs full scan
 ```
 
 ---
@@ -2242,6 +2243,183 @@ pass now.
 
 Run it: `make demo-index`.
 
+### `0x11` Non-unique indexes — lists and bitmaps
+
+Until now every secondary index was unique: one key, one row. Real columns are
+not like that. Many orders share one `status`; many people share one `city`.
+This step adds the two classic ways to index such a column. A **list index**
+is a B+Tree that stores one entry per row, duplicates and all. A **bitmap
+index** keeps, for each value, the set of rows that have it, as a roaring
+bitmap (built in `0x11-core`). Bitmaps can then be combined with AND, OR and
+AND NOT to answer questions with several conditions at once.
+
+**In short:** a non-unique B+Tree index is the unique index minus the
+uniqueness check. A bitmap index maps each value to a bitmap of row numbers,
+lives in memory, and is rebuilt from the table when the database opens. Several
+bitmaps combine in microseconds, and the result comes back in heap order.
+
+**Value lists: the same entry, no check.** Since `0x10` every index entry has
+been `EncodeKey(values) ++ RowID` (6 bytes: page u32, slot u16). A unique index
+probes for the key before it inserts. A non-unique index simply skips the
+probe. Two rows with the same key are still two different entries, because
+their RowIDs differ, and they sort by RowID inside the key:
+
+```
+key "open"                         RowID
+01 6f 70 65 6e 00 00               00 00 00 02  00 00     page 2, slot 0
+01 6f 70 65 6e 00 00               00 00 00 02  00 02     page 2, slot 2
+01 6f 70 65 6e 00 00               00 00 00 02  00 04     page 2, slot 4
+```
+
+(`make demo-bitmap` prints exactly these bytes.) A lookup is a range scan from
+the key to the key's *successor* (the shortest byte string that sorts after
+every string starting with the key). `Lookup(index, values...)` does this. With
+fewer values than index columns it is a prefix lookup: `(name)` on an index of
+`(name, code)` finds every code. Postgres 12 and later store duplicates this
+way too (the heap TID is part of the key). MySQL's InnoDB appends the primary
+key instead. SQLite appends the rowid.
+
+`GetBy` (one row) now refuses a non-unique index with `ErrNotUnique`.
+
+**Bitmap index: value to row set.** A bitmap index is a Go map from the
+encoded key to a `*bitmap.Bitmap`. Each row is one number:
+
+```
+RowID (page 3, slot 7)  ->  3 << 10 | 7  =  3 x 1024 + 7  =  3079
+```
+
+The heap allows at most 1024 slots per page, so 10 bits hold the slot. One
+roaring container covers 65,536 numbers, which is 64 heap pages. `RowBit` and
+`RowAt` convert both ways. A value with no rows left is deleted from the map,
+so the index never holds an empty bitmap. NULL is a value like any other: both
+new kinds index it, and `Eq(index, NULL)` means `IS NULL`.
+
+**One maintenance function.** Insert, Update, Delete, their rollbacks, and
+`AddIndex`'s backfill all go through `maintain`. For a tree it deletes and puts
+entries in one mini-transaction; for a bitmap it removes and adds one bit. The
+bitmap step checks first that the old bit is there and the new one is not, so a
+refused change leaves nothing half done. Tests make every index step fail in
+turn and check that the rows and every index (bitmaps included) are as before.
+
+**In memory, rebuilt on open.** A bitmap index has no pages: its catalog root
+is 0. `table.Open` rebuilds all bitmap indexes of a table in one heap scan.
+This is a trade-off. Opening costs a scan, but there is nothing to log, flush
+or recover. Oracle does the other thing and stores bitmap indexes on disk.
+Later steps keep the promise in DESIGN: abort (`0x15`) undoes bitmap changes in
+memory, recovery (`0x16`) rebuilds them after undo, and under MVCC (`0x19`)
+each hit is rechecked against the visible row version.
+
+**Several conditions at once.** Expressions are built from `Eq`, `In`, `And`,
+`Or` and `AndNot`:
+
+```go
+e := table.AndNot(
+    table.And(table.Eq("bm_status", shipped), table.In("bm_region", r2, r5)),
+    table.Eq("bm_gift", true))
+```
+
+`Match` turns each `Eq` into a bitmap and folds them with the bitmap set
+operations. An `Eq` on a bitmap index copies that value's bitmap. An `Eq` on a
+B+Tree index (unique or not) scans the key's range and adds each RowID to a new
+bitmap, just like a Postgres *Bitmap Index Scan*. So a tree index and a bitmap
+index can be mixed in one expression. `MatchIDs` returns the RowIDs in heap
+order (page, then slot). `Select` returns the rows: it reads each row from the
+heap and **rechecks** it against the expression, because the row may have
+changed after the bitmap was built (Postgres calls this the *recheck*). Rows
+that start matching later are not added.
+
+**Scans hold nothing between calls.** A `Lookup` or `IndexScan` on a bitmap
+index takes the table's read lock for one `Next`, then lets go. To resume it
+looks the value's bitmap up again and calls `Iterator.SeekAfter(last)`. That
+never repeats a row and never skips one that stayed matching. `SeekAfter`
+handles the largest possible value instead of wrapping to 0. A test changes the
+value under an open scan thousands of times (deletes, moves, inserts, a
+container switching shape) and checks no duplicates, ascending RowIDs, and that
+every row matching for the whole scan came back.
+
+**Numbers.** `make demo-bitmap`: 200,000 orders, a 16,384-frame pool (so
+everything is cached), Apple M1 Pro shared with other jobs. Sizes:
+
+```
+index         kind     values  entries   bytes       bytes/row
+bm_status     bitmap        4  200,000     407,056     2.04    780 array containers
+bt_status     btree         4  200,000   9,609,216    48.05    2,346 pages
+bm_customer   bitmap   50,000  200,000   2,650,000    13.25    200,000 array containers
+bt_customer   btree    50,000  200,000   8,458,240    42.29    2,065 pages
+```
+
+The bitmap is 24 times smaller for 4 values, 3 times for 50,000. With 50,000
+values almost every row is alone in its container and pays a 9-byte header.
+The table's rows are about 35 per page and the heap's pages are spread over
+page ids 2 to 12,464, because the six trees take pages in between. So one
+64-page container sees only about 28 heap pages, under 4096 rows, and every
+container stays an array.
+
+Time to find the RowIDs of every match (best of 3):
+
+```
+                                         bitmap     B+Tree list   full scan
+status = 'shipped' (50,000 rows)         188 us       2,539 us    33,970 us
+customer = 12345 (4 rows)                0.2 us         0.9 us    33,856 us
+status AND region IN (2) AND NOT gift    295 us       2,810 us    34,175 us   (7,970 rows)
+```
+
+The last line's middle column takes `status` from the B+Tree index and the
+rest from bitmaps. `go test -bench . ./internal/table/` on 100,000 rows gives
+the same shape: 86 us vs 1.23 ms vs 16.2 ms for one low-cardinality value.
+
+Open with 4 bitmap indexes took 439 ms; open after dropping them 302 ms. So the
+rebuild costs about 137 ms per 200,000 rows here.
+
+**The checker.** `Check` was written MVCC-proof in `0x10`: every live row has
+its entries, and every entry points at a live row whose key matches. It now
+covers every kind. For bitmaps it also refuses an empty bitmap and a number
+past the last possible page. A random model test runs 600 steps per seed (3
+seeds; 250 steps on a smaller pool under `-short`, so it still evicts) on a table with a unique index, two list indexes and three bitmap
+indexes, runs `Check` after every step, compares lookups and 360 random
+expressions with a Go map, and reopens the table 12 times to compare the
+rebuilt bitmaps byte for byte. A fuzzer builds random expressions and compares
+`Match` and `Select` with a full scan: 39,255 inputs in 60 s, no failure.
+A second one damages bytes of a database file with bitmap indexes and opens
+it: 7,752 inputs in 60 s, no panic.
+
+**Bitmap fixes from review.** `Decode` now checks every byte before it
+allocates anything: a 2,000-container input with a flaw at the end makes no
+allocation (before: one per container). `And` and `AndNot` give back an array's
+spare room when it shrinks to under half: the values move to a new array of
+exactly the right size, so the old one can be freed. The list of containers
+does the same. A nil `*Bitmap` acts as the empty
+set. The Decode fuzzer ran 5,523,557 inputs in 60 s after the change.
+
+**Fixes from the second review.** Dropping a table that has a bitmap index
+used to free none of its pages: `Drop` emptied the bitmap first, and the page
+walk then mistook the bitmap index for a tree and read page 0. The code now asks
+the index *kind*, never whether its map is empty. `Create` now clears any root
+page a caller put on a bitmap index, as `AddIndex` already did, so the
+definition it hands back always reopens.
+
+**Tests have teeth.** Seventeen planted bugs, one at a time, each made a test
+fail, and a second review found 21 more that no test caught (a missing table
+lock in `Match`, off-by-one slot and page limits, a scan that drops the RowID
+from its key, an AND that keeps going after it is empty, array trims that keep
+the old memory). Each now has a test that fails when the bug is put back. The
+first seventeen include a bitmap scan that keeps the last RowID of the previous value,
+AND NOT run as AND, an OR that stops at an empty first argument, a `Select`
+without its recheck, `RowBit` using `page<<16`, `Open` skipping the rebuild, and
+a checker that accepts an empty bitmap.
+
+**Known limits.**
+
+- Bitmap indexes are rebuilt on every open: about 0.7 ms per 1,000 rows here.
+- An ordered scan of a bitmap index finds the next value by looking at every
+  value, so it suits few distinct values. Equality lookups go straight to the
+  value.
+- `Select` builds the whole result bitmap first (about 2 bytes per matching
+  row), like Postgres, instead of streaming one page at a time.
+- Interleaved page ids dilute containers, as above. A per-table page range or
+  a page-number map would fix it.
+- No range predicates in expressions yet; `0x12`'s planner will pick plans.
+
 ---
 
 ## Layout
@@ -2267,7 +2445,8 @@ internal/
   latch/            lock striping, ordered locking, a cancellable mutex
   record/           typed values, the row format, schema evolution, order-preserving composite keys
   catalog/          tables, schema history, indexes, DDL checks, the catalog as bytes
-  table/            a table: heap + unique B-tree indexes (key ++ RowID), one maintain path, the consistency checker
+  table/            a table: heap + unique, non-unique and bitmap indexes, one maintain path, row expressions, the checker
+  bitmap/           roaring bitmap: array and bitmap containers, set operations, strict Decode
   db/               a database file: catalog rows behind a fixed head page, DDL, checkpoint, page accounting
 ```
 

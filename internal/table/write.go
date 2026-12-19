@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 
+	"github.com/scute-db/scutedb/internal/bitmap"
 	"github.com/scute-db/scutedb/internal/bufpool"
 	"github.com/scute-db/scutedb/internal/core"
 	"github.com/scute-db/scutedb/internal/heap"
@@ -123,17 +125,17 @@ func (t *Table) unique(keys, old []ikey) error {
 	return nil
 }
 
-func entryAt(keys []ikey, i int, rid core.RowID) []byte {
+func prefixAt(keys []ikey, i int) []byte {
 	if keys == nil {
 		return nil
 	}
-	return entry(keys[i].prefix, rid)
+	return keys[i].prefix
 }
 
 func (t *Table) maintain(ixs []*index, rid core.RowID, old, new []ikey) error {
 	var done []int
 	for i, ix := range ixs {
-		o, n := entryAt(old, i, rid), entryAt(new, i, rid)
+		o, n := prefixAt(old, i), prefixAt(new, i)
 		if bytes.Equal(o, n) {
 			continue
 		}
@@ -145,7 +147,7 @@ func (t *Table) maintain(ixs []*index, rid core.RowID, old, new []ikey) error {
 			errs := []error{err}
 			for j := len(done) - 1; j >= 0; j-- {
 				k := done[j]
-				_, uerr := t.swap(ixs[k], rid, entryAt(new, k, rid), entryAt(old, k, rid))
+				_, uerr := t.swap(ixs[k], rid, prefixAt(new, k), prefixAt(old, k))
 				errs = append(errs, uerr)
 			}
 			return errors.Join(errs...)
@@ -174,9 +176,12 @@ func (t *Table) run(stage string, pages *atomic.Uint64, work func(m *bufpool.MTR
 }
 
 func (t *Table) swap(ix *index, rid core.RowID, old, new []byte) (bool, error) {
+	if ix.isBitmap() {
+		return t.swapBits(ix, rid, old, new)
+	}
 	return t.run("index "+ix.def.Name, &t.stats.indexPages, func(m *bufpool.MTR) error {
 		if old != nil {
-			found, err := ix.tree.DeleteMTR(m, old)
+			found, err := ix.tree.DeleteMTR(m, entry(old, rid))
 			if err != nil {
 				return err
 			}
@@ -185,10 +190,53 @@ func (t *Table) swap(ix *index, rid core.RowID, old, new []byte) (bool, error) {
 			}
 		}
 		if new != nil {
-			return ix.tree.PutMTR(m, new, rid)
+			return ix.tree.PutMTR(m, entry(new, rid), rid)
 		}
 		return nil
 	})
+}
+
+func RowBit(rid core.RowID) uint64 {
+	return uint64(rid.Page)<<heap.SlotBits | uint64(rid.Slot)
+}
+
+func RowAt(v uint64) (core.RowID, error) {
+	if v>>heap.SlotBits > math.MaxUint32 {
+		return core.RowID{}, fmt.Errorf("%w: bitmap value %d is past the last page", ErrInconsistent, v)
+	}
+	return core.RowID{Page: core.PageID(v >> heap.SlotBits), Slot: uint16(v & (heap.MaxSlots - 1))}, nil
+}
+
+func (t *Table) swapBits(ix *index, rid core.RowID, old, new []byte) (bool, error) {
+	if err := t.step("index " + ix.def.Name); err != nil {
+		return false, err
+	}
+	if int(rid.Slot) >= heap.MaxSlots {
+		return false, fmt.Errorf("%w: row %v has a slot past %d and cannot go in bitmap index %q", ErrInconsistent, rid, heap.MaxSlots-1, ix.def.Name)
+	}
+	v := RowBit(rid)
+	if old != nil && !ix.bits[string(old)].Contains(v) {
+		return false, fmt.Errorf("%w: index %q has no entry for row %v", ErrInconsistent, ix.def.Name, rid)
+	}
+	if new != nil && ix.bits[string(new)].Contains(v) {
+		return false, fmt.Errorf("%w: index %q already has this entry for row %v", ErrInconsistent, ix.def.Name, rid)
+	}
+	if old != nil {
+		b := ix.bits[string(old)]
+		b.Remove(v)
+		if b.IsEmpty() {
+			delete(ix.bits, string(old))
+		}
+	}
+	if new != nil {
+		b := ix.bits[string(new)]
+		if b == nil {
+			b = bitmap.New()
+			ix.bits[string(new)] = b
+		}
+		b.Add(v)
+	}
+	return true, nil
 }
 
 func (t *Table) prepare(vals []record.Value) ([]byte, []ikey, error) {

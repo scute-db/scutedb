@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/scute-db/scutedb/internal/bitmap"
 	"github.com/scute-db/scutedb/internal/bufpool"
 	"github.com/scute-db/scutedb/internal/catalog"
 	"github.com/scute-db/scutedb/internal/core"
@@ -23,7 +24,9 @@ const (
 var (
 	ErrNoPool       = errors.New("scutedb/table: no buffer pool")
 	ErrBadDef       = errors.New("scutedb/table: invalid table definition")
-	ErrUnsupported  = errors.New("scutedb/table: only unique B-tree indexes exist in this step")
+	ErrUnsupported  = errors.New("scutedb/table: unsupported index kind")
+	ErrNotUnique    = errors.New("scutedb/table: the index is not unique, so a key can match many rows")
+	ErrBadExpr      = errors.New("scutedb/table: invalid row expression")
 	ErrDuplicate    = errors.New("scutedb/table: duplicate key in a unique index")
 	ErrNotFound     = fmt.Errorf("scutedb/table: no such row: %w", core.ErrNotFound)
 	ErrNoIndex      = errors.New("scutedb/table: no such index")
@@ -54,6 +57,7 @@ type Stats struct {
 type index struct {
 	def   catalog.IndexDef
 	tree  *disktree.Tree
+	bits  map[string]*bitmap.Bitmap
 	types []record.Type
 	pos   []int
 	gone  bool
@@ -76,8 +80,15 @@ type Table struct {
 }
 
 func supported(ix catalog.IndexDef) error {
-	if ix.Kind != catalog.BTree || !ix.Unique {
-		return fmt.Errorf("%w: index %q is a %s index with unique=%v", ErrUnsupported, ix.Name, ix.Kind, ix.Unique)
+	ok := false
+	switch ix.Kind {
+	case catalog.BTree:
+		ok = ix.Unique || !ix.Primary
+	case catalog.Bitmap:
+		ok = !ix.Unique && !ix.Primary
+	}
+	if !ok {
+		return fmt.Errorf("%w: index %q is a %s index with unique=%v, primary=%v", ErrUnsupported, ix.Name, ix.Kind, ix.Unique, ix.Primary)
 	}
 	return nil
 }
@@ -99,8 +110,13 @@ func newIndex(def catalog.TableDef, ixd catalog.IndexDef) (*index, error) {
 		}
 		ix.pos[i], ix.types[i] = p, cur.Columns[p].Type
 	}
+	if ixd.Kind == catalog.Bitmap {
+		ix.bits = map[string]*bitmap.Bitmap{}
+	}
 	return ix, nil
 }
+
+func (ix *index) isBitmap() bool { return ix.def.Kind == catalog.Bitmap }
 
 func checkDef(def catalog.TableDef) error {
 	if len(def.Current().Columns) == 0 {
@@ -132,6 +148,12 @@ func Create(pool *bufpool.Pool, def catalog.TableDef) (*Table, catalog.TableDef,
 	}
 	t.heap, t.def.HeapHead = h, head
 	for i := range t.def.Indexes {
+		if t.def.Indexes[i].Kind == catalog.Bitmap {
+			t.def.Indexes[i].Root = 0
+			ix, _ := newIndex(t.def, t.def.Indexes[i])
+			t.attach(ix)
+			continue
+		}
 		tree, root, err := newTree(pool)
 		if err != nil {
 			return nil, catalog.TableDef{}, fmt.Errorf("scutedb/table: create %q: %w", def.Name, errors.Join(err, t.release()))
@@ -161,7 +183,17 @@ func Open(pool *bufpool.Pool, def catalog.TableDef) (*Table, error) {
 		return nil, fmt.Errorf("scutedb/table: open %q: %w", def.Name, err)
 	}
 	t.heap = h
+	var bitmaps []*index
 	for _, ixd := range def.Indexes {
+		if ixd.Kind == catalog.Bitmap {
+			if ixd.Root != 0 {
+				return nil, fmt.Errorf("%w: bitmap index %q of table %q has root page %d, but bitmap indexes live in memory", ErrBadDef, ixd.Name, def.Name, ixd.Root)
+			}
+			ix, _ := newIndex(def, ixd)
+			t.attach(ix)
+			bitmaps = append(bitmaps, ix)
+			continue
+		}
 		if ixd.Root == 0 {
 			return nil, fmt.Errorf("%w: index %q of table %q has no root", ErrBadDef, ixd.Name, def.Name)
 		}
@@ -172,6 +204,9 @@ func Open(pool *bufpool.Pool, def catalog.TableDef) (*Table, error) {
 		ix, _ := newIndex(def, ixd)
 		ix.tree = tree
 		t.attach(ix)
+	}
+	if err := t.backfill(bitmaps); err != nil {
+		return nil, fmt.Errorf("scutedb/table: rebuild the bitmap indexes of %q: %w", def.Name, err)
 	}
 	return t, nil
 }
