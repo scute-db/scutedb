@@ -6,9 +6,27 @@ A *scute* is one of the bony plates that make up a turtle's shell. A shell is
 made of plates; a database file is made of pages. 
 
 
-**Status:** Phases 0 and A complete. Phase B is under way: a storage manager
-allocates and recycles pages, a buffer pool keeps the hot ones in memory, and the
-B+Tree now lives on disk and survives a restart.
+**Status:** Phases 0, A, B and C complete. The engine is now a real data store: typed
+rows in a heap file under RowIDs that never change, a catalog, unique,
+non-unique and bitmap indexes kept in step with the rows, and a small query
+layer (operators, a planner, Explain) behind a transaction-shaped API.
+Phase D (durability and transactions) is next.
+
+**The layers today**, top to bottom. Each layer is built on the ones below it:
+
+```
+transactions    tx := db.Begin(); tx.Insert / Get / Select / Update / Delete    internal/db
+queries         conditions -> planner -> operators, one row at a time           internal/exec
+tables          rows and every index changed together, or not at all            internal/table
+rows | indexes  heap file of rows | B+Tree on disk, bitmaps in memory           internal/heap, record | disktree, bitmap
+buffer pool     a few pages kept in memory, latches, all-or-nothing changes     internal/bufpool, latch
+page store      one file, a free list, checkpoints                              internal/pagestore
+pages           4,096 bytes each, read and written whole                        internal/page, fileio
+```
+
+What it does not do yet: survive a crash between two checkpoints, undo a
+failed change, or keep two transactions out of each other's way. Those are
+Phase D.
 
 ---
 
@@ -23,6 +41,13 @@ make demo-delete           # borrow, merge and root collapse, traced live
 make demo-nodepage         # decode a real B+Tree page out of a real file
 make demo-pagestore        # free lists, checkpoints, and twenty kill -9 restarts
 make demo-bufpool          # LRU vs LRU-K under a scan, and a disk B+Tree that survives a restart
+make demo-latch            # a deadlock caught and released, lock order, lock striping
+make demo-crabbing         # coarse lock vs latch crabbing at 1/2/4/8 goroutines
+make demo-record           # a row byte by byte, an old row under a new schema, keys that sort as bytes
+make demo-heap             # a slotted page in hex, a tombstone vs a free slot, a moved row, the FSM rebuilt
+make demo-index            # point lookup by a unique index vs a full scan over 100,000 rows
+make demo-bitmap           # low vs high cardinality: bitmap index vs B+Tree index vs full scan
+make demo-query            # Explain plans, index vs seq scan, a million-row streaming scan, update/delete by Where
 ```
 
 ---
@@ -33,9 +58,9 @@ make demo-bufpool          # LRU vs LRU-K under a scan, and a disk B+Tree that s
 |-------|------|--------|
 | **0** | Foundations — interfaces, the naive database, pages | **done** |
 | **A** | Bytes & the B+Tree | **done** |
-| B | Persistence — storage manager, buffer pool, locking | **in progress** |
-| C | A real data store — schema, rows, indexes | |
-| D | Transactions — WAL, recovery, 2PL, MVCC | |
+| **B** | Persistence — storage manager, buffer pool, locking | **done** |
+| **C** | A real data store — schema, rows, indexes | **done** |
+| D | Transactions — WAL, recovery, 2PL, MVCC | next |
 | E | Beyond — LSM engine, Raft, server, query planner | |
 
 ---
@@ -656,11 +681,11 @@ replaces those pointers with page IDs, and the tree starts living on disk.
 Deliberate, each one is a later step:
 
 - ~~`Page.Append` writes items with no separator~~ → fixed in `0x03`
-- The B+Tree is pointers in memory and nothing persists → `0x09` (nodes become pages)
-- No way to find item *n* without walking items 1..*n-1* → `0x0F` (slot directory)
+- ~~The B+Tree is pointers in memory and nothing persists~~ → fixed in `0x09` and `0x0B` (nodes are pages, the tree lives on disk)
+- ~~No way to find item *n* without walking items 1..*n-1*~~ → fixed in `0x0F` (slot directory)
 - ~~`File.Allocate` never reuses a freed page~~ → fixed in `0x0A` (free list)
 - The reserved header bytes hold no checksum → `0x13`
-- Nothing is thread-safe → `0x0C`
+- ~~Nothing is thread-safe~~ → fixed in `0x0C` and `0x0D`
 
 ---
 
@@ -1202,7 +1227,7 @@ or flushed. Inserting 20,000 keys in random order into a disk tree through a
 
 ```
 mode           page writes   per insert
-write-back     12,735        0.64
+write-back     12,517        0.63
 write-through  20,255        1.01
 ```
 
@@ -1244,7 +1269,8 @@ only promotes them if they are touched again after a delay. SQLite keeps a plain
 LRU cache per connection.
 
 **The B+Tree on disk.** `disktree` is a B+Tree whose nodes are `nodepage` pages.
-Each operation pins one or two frames at a time and unpins all of them on every
+Reads pin one frame at a time; a split pins every page it changes at once, up to
+`2 x height + 1` frames (`disktree.MinFrames`). Every pin is released on every
 path; tests check that no frame is left pinned after any operation, even with a
 failing disk. An iterator holds no pin between `Next` calls: it copies one
 leaf's keys, and to refill it walks down from the root to the last key it
@@ -1279,19 +1305,11 @@ just removed. Without merges, a delete touches one leaf, and a page that was par
 of the tree stays part of it. Postgres's B-Tree never merges either; it removes a
 page only once it is completely empty, during `VACUUM`.
 
-**Splits allocate first and write last.** A split builds every new node in
-memory and allocates every page it needs before it changes anything; if an
-allocation fails, those pages are freed. Then it copies the images into their
-frames, new pages first and old pages top-down, so a parent learns about a new
-right page before the left page gives up its upper half. If a read or write
-fails before any old page changed, the split is undone. After that point, the
-tree keeps the remaining images in memory: reads still find every key, and the
-next `Put`, `Delete`, `Validate` or `Close` writes them first and refuses
-everything else until it can. In write-through mode a failed write never stops a
-split; the image is in its frame, and the pool retries the write at the next
-unpin. Cutting splits short at each of the first eight reads or writes, in 8
-setups, undid 51 and left 8 for the next change to finish; each time the tree
-validated and owned exactly the pages the store had handed out.
+**A split is all or nothing.** A split runs inside one mini-transaction (see
+`0x0C`): it pins and write-latches every page it will change, and allocates
+every new page, before it changes any of them. If a read, a write or an
+allocation fails on the way, the mini-transaction puts every page back and
+frees the new pages, so the tree is exactly as it was.
 
 **Bytes from disk are checked before use.** The pool clears a frame's *verified*
 mark whenever it reads the page from the file. The tree runs `Validate` on a
@@ -1311,7 +1329,7 @@ away, as in Postgres; SQLite keeps a list of free blocks in the page instead.
 **How strong are the tests?** Statement coverage is 99.7% for `bufpool`, 97.5%
 for `disktree` and 96.9% for `nodepage`. The model tests run random puts,
 deletes, gets and scans against a Go map through an 8-frame pool; one run made
-122,899 evictions. Of eighteen bugs planted by hand, seventeen made a test fail
+129,107 evictions. Of eighteen bugs planted by hand, seventeen made a test fail
 (one only by hanging; scans now fail at once on a key that does not increase).
 The last, write-through not retrying a failed write, now has its own test. A
 review then made 288 small automatic changes (*mutants*), one at a time: 211 made
@@ -1322,12 +1340,10 @@ against a model, 27,399 of node edits.
 
 **Known limits**, each deliberate:
 
-- Nothing is safe for concurrent use yet; that is `0x0C`.
 - The tree overwrites pages in place, so the file is whole only after a clean
   `FlushAll` and checkpoint; a crash in between can leave it part old and part
   new. The write-ahead log in `0x14` fixes that. In memory the tree is never
-  left half split, but a `Put` that fails late in its split is finished by the
-  next change, not rolled back.
+  left half split, and a `Put` that fails is rolled back by its mini-transaction.
 - Pages emptied by deletes are never given back to the store.
 - Leaves split in half even when keys arrive in order, so an in-order load leaves
   them about half full. Postgres and SQLite both have a special case for this.
@@ -1336,6 +1352,1432 @@ against a model, 27,399 of node edits.
   keeps it for a while longer.
 
 Run it: `make demo-bufpool`.
+
+### `0x0C` Concurrency — locks and the race detector
+
+Up to `0x0B`, one goroutine did everything. Now many goroutines can share the
+buffer pool, the page store and the disk B+Tree at once. A new package,
+`internal/latch`, takes several locks without deadlocking, and the pool gains
+**mini-transactions**: several page changes that all happen or none do.
+
+In short: short-lived *latches* guard bytes in memory, every lock is taken in one
+global order so no deadlock can form, the page table is split into stripes, and a
+B+Tree split is one all-or-nothing mini-transaction.
+
+**Latches and locks.** Databases use two words for two jobs.
+
+- A **latch** guards bytes in memory for a moment, such as one page while it is
+  read or changed. It is held for microseconds and always taken in a fixed order,
+  so it needs no deadlock detector. Each frame has one `sync.RWMutex` (many
+  readers or one writer), reached only through the pool (`pool.RLatch(f)`,
+  `pool.WLatch(f)`) or a mini-transaction, so `0x14` can hook the write latch.
+- A **lock** guards a logical thing, such as a row, for a whole transaction. It
+  can be held for seconds, deadlocks are normal, and a detector breaks them.
+  Locks arrive in `0x18`.
+
+Postgres calls its latches LWLocks and its locks heavyweight locks; InnoDB has
+rw-latches and record locks.
+
+**Lock granularity.** A lock can cover a lot or a little. Coarse is simple and
+takes few locks. Fine lets more goroutines work at once, but takes more locks and
+gives more chances to deadlock.
+
+```
+level     guards              in ScuteDB now                          later
+database  the whole file      nothing yet                             a db gate for DDL (0x15)
+table     one tree or table   Tree.mu: readers share, writers alone   table mutex (0x10), crabbing (0x0D)
+page      one 4 KB frame      the frame latch, via pool or MTR        heap page latches (0x0F)
+row       one row or key      nothing yet                             the lock manager (0x18)
+```
+
+**Deadlock and lock order.** Goroutine A holds lock 1 and waits for lock 2;
+goroutine B holds lock 2 and waits for lock 1. Neither can move: a **deadlock**.
+`make demo-latch` builds exactly this with `latch.Mutex`, a mutex that can give
+up when a channel closes, so a watchdog can break what a `sync.Mutex` would keep
+forever:
+
+```
+after 500ms neither has finished: each waits for the lock the other holds.
+A gave up and let go of its first lock
+B gave up and let go of its first lock
+```
+
+A cycle of waits needs someone to take locks against the order. If everyone
+takes locks in one agreed order, no cycle can form. `latch.LockInOrder` sorts a
+set of locks by id first: with A listing (1, 2) and B listing (2, 1), DEMO_ORDERED
+with no deadlock. ScuteDB's **global lock order**, which every step follows:
+
+```
+db gate
+ -> catalog / table mutex
+ -> tree latches (top-down, left to right)
+ -> heap mutex
+ -> heap page latches (one at a time, or by ascending page id)
+ -> pool stripe
+ -> pagestore mutex
+ -> WAL mutex
+```
+
+Never enter a tree while holding a heap latch, or the reverse. Never wait in the
+lock manager while holding any latch, pin or mutex: lock first, then latch, read,
+and check again. Inside the pool, a stripe comes before the replacer mutex, and
+no pool lock is held while a page is read or written or while waiting for a latch.
+
+**Striping.** With one mutex around the page table, every `Fetch` waits in one
+queue. **Lock striping** splits the table into N small maps, each with its own
+lock, chosen by a hash of the page id (multiply by `0x9E3779B97F4A7C15`, keep the
+top bits). Two goroutines that want different pages usually take different
+locks. Each stripe is padded to its own 64-byte cache line, so two stripes never
+share one (*false sharing* would make CPUs fight over a line neither needs).
+`make demo-latch`, 10-CPU laptop, best of three, millions of operations a second:
+
+```
+DEMO_TABLE
+```
+
+The page table alone gains DEMO_GAIN. The whole pool barely moves: every `Fetch`
+and `Unpin` also takes the one replacer mutex (LRU order and pin counts), so
+striping only moved the queue there. Postgres splits its buffer table into 128
+partitions too, then avoids a global replacer with clock-sweep and an atomic pin
+count in each buffer header.
+
+**How the pool stays right.** A frame is `free`, `loading`, `ready` or `in
+transit`.
+
+- A page being read is in the page table, marked *loading*. A second `Fetch`
+  waits for that one read, so nobody sees a half-loaded frame.
+- A dirty victim stays in the page table, marked *in transit*, until its write
+  finishes. A `Fetch` of it waits, then reads the new bytes; if the page left the
+  table first, that `Fetch` would read the old bytes from the file.
+- `Fetch` never waits for a free frame. If every frame is pinned or in transit,
+  it returns `ErrNoFreeFrame` at once.
+- `Flush` holds the page's read latch while it copies and writes it, and clears
+  *dirty* under that same latch, so no change slips in between.
+- An evictor that picked a victim checks again under the stripe lock, because a
+  reader may have pinned it a moment before.
+
+Each rule has a test that blocks a fake disk on a channel and watches the pool
+through a hook, with no sleeps.
+
+**Mini-transactions.** A split changes up to `2 x height + 1` pages: each node on
+the way up, a new right sibling for each, and two new pages when the root splits.
+Any subset of those changes is a broken tree, so a split is one
+**mini-transaction** (*MTR*), the idea InnoDB calls `mtr`:
+
+```go
+m := pool.Begin()
+f, err := m.Fetch(id)    // pin; m.NewPage(kind) pins a new page
+err = m.WLatch(f)        // write latch, plus a copy of the page: the before-image
+...                      // change f.Page()
+err = m.Commit()         // mark changed pages dirty, unlatch, unpin
+err = m.Abort()          // or: put every before-image back, free the new pages
+```
+
+`m.Release(f)` lets go of a page early, but refuses one this MTR changed.
+`m.Free(id)` frees at commit. `m.SetUndo(txn, prevLSN, payload)` keeps an undo
+record for `0x15`. `m.TakeLock(l)` takes a coarser lock, such as a tree's mutex,
+once per MTR and keeps it until `Commit` or `Abort`, which let go of it only
+after every latch and pin. The lock must be a non-nil pointer such as `&mu`,
+so the MTR can tell locks apart with `==`; anything else gets `ErrBadLock`. `Put`, `Delete` and `Create` make their own MTR;
+`PutMTR`, `DeleteMTR` and `CreateMTR` take the caller's, so later steps keep
+these signatures. A split plans with one read latch at a time, write-latches
+every page it will change top-down, allocates its new pages, and only then
+writes. Any failed read, write or allocation aborts it and leaves the tree
+exactly as it was; a test cuts a split short at every disk call it makes (2, 2,
+4 and 7 calls in four kinds of split). This replaces `0x0B`'s "finish it at the
+next change". The price: a writer needs `disktree.MinFrames(height)` =
+`2 x height + 1` free frames.
+
+In `0x14`, `Commit` will append **one** log record (the undo payload, a full page
+image or byte diff per changed page, the allocations) and set each page's LSN
+before it unlatches. Recovery replays whole MTRs, so no crash leaves half a split.
+
+**The tree and the store.** Each tree has one `sync.RWMutex`: `Get`, `Validate`
+and scan refills share it; `Put` and `Delete` hold it alone until their MTR
+commits. `PutMTR`, `DeleteMTR` and `CreateMTR` give it to the caller's MTR with
+`m.TakeLock`, so it stays taken until that MTR commits or aborts, even across
+several calls. It must: the MTR keeps its write latches between calls, so if the
+lock were let go after each call, a `Get` could take the lock, wait for one of
+those latches, and leave the MTR's next call waiting for the lock forever. The
+order stays tree lock first, page latches second. Two more rules follow: a tree
+operation reads a page its MTR has only pinned under that page's read latch,
+like any other page, and a goroutine with an open MTR must not touch that tree
+outside it (`Get`, `Scan`, `Validate`, `Put`, `Delete` or a second MTR), which
+would wait for the lock it holds. A scan holds no lock, latch or pin between
+`Next` calls: it copies one leaf and finds its place again by its last key.
+`0x0D` replaces the tree lock with latch crabbing. `pagestore` puts one mutex
+around every method.
+
+**What the race detector does and does not prove.** `go test -race` watches every
+memory access and every lock while tests run. It reports two goroutines touching
+the same memory, at least one writing, with nothing ordering them. Every test
+passes under it, including a pool stress test (8 goroutines, pages holding a
+pattern and a counter, MTR transfers that must keep a total) and two tree stress
+tests: 8 writers on their own key ranges beside 4 readers running `Validate` and
+scans, and 4 writers that change 2 or 3 keys in each MTR, then commit or abort,
+beside 3 readers through a 20-frame pool. Each final tree must equal the
+writers' models exactly.
+
+It does **not** prove the code right. It sees only code that ran, in the orders
+that happened. It never reports a deadlock; the opposite-order test needs its own
+watchdog. And it misses races in logic: steps that each take a lock but should
+have been one step. Two planted bugs show this. One let a dirty victim leave the
+page table before its write finished; the other let `Put` share the tree lock.
+Under `-race` both gave **zero** race reports, because every byte was still
+touched under some latch. The stress tests caught them anyway: a page counter
+behind by one ("163 after 164 increments: an update was lost") and a leaf chain
+`Validate` rejected. A third plant, `pagestore.Allocate` without its mutex, is a
+plain data race: 33 reports. The detector also costs time: `bufpool`'s tests take 5.0 s
+plain and 45.4 s with `-race`, `disktree`'s 4.8 s and 58.5 s.
+
+**How strong are the tests?** Statement coverage is 99.9% for `bufpool`, 100% for
+`latch`, 97.3% for `disktree` and 98.3% for `pagestore`. Thirteen planted bugs were
+each caught. A review round then made one-line changes to the code (mutants): 37 that
+no test caught now have tests that catch them, and 24 more were shown to change
+nothing a caller can see. The mini-transaction fuzzer, which checks random
+`Fetch`/`WLatch`/`Commit`/`Abort` scripts against a model, ran 60,212 scripts in 30 s
+with no failure.
+
+**Known limits**, each deliberate:
+
+- One lock per tree: writers to one tree go one at a time until `0x0D`, and an
+  MTR that changes a tree keeps the whole tree to itself until it ends. An MTR
+  that changes two trees takes their locks in the order it touches them, so
+  callers must touch trees in one agreed order.
+- The replacer mutex is global, so pool hits stop scaling past two goroutines.
+- `pagestore` holds its mutex while it reads or writes the file.
+- MTRs log nothing yet (`0x14`). The file is consistent only after a clean
+  `FlushAll` and checkpoint.
+- `Fetch` fails rather than waits when every frame is pinned, so a pool must be
+  sized for its busiest moment.
+
+Run it: `make demo-latch`.
+
+### `0x0D` Latch crabbing
+
+In `0x0C` each tree had one lock. Readers shared it; a writer had the whole tree
+to itself. Now a tree can also run without that lock: each operation latches only
+the pages it walks through, and lets go of them as it goes down.
+
+In short: hold the parent until the child is latched, take write latches only
+where a change can happen, start again carefully when a leaf is full, let scans
+walk right along the leaves (nothing ever merges), and do one tree operation per
+mini-transaction.
+
+`CreateWith(pool, disktree.Options{Concurrency: disktree.Crabbing})` and
+`OpenWith` turn it on; `Create` and `Open` still make a `Coarse` (`0x0C`) tree.
+
+**Hand over hand.** A **latch** is a short lock on one page in memory (`0x0C`).
+**Latch crabbing** (or *lock coupling*) moves down the tree like a crab: one claw
+holds while the other reaches. A goroutine latches the child **before** it lets go
+of the parent, so no split can slip in between and move its key elsewhere.
+
+```
+Get(k), height 3              held after the step
+  R-latch root                 [root]
+  R-latch child               [root, child]
+  let go of root               [child]
+  R-latch leaf                 [child, leaf]
+  let go of child              [leaf]
+  read k, let go of leaf       []
+```
+
+**Optimistic, then pessimistic.** Most inserts fit in their leaf, so `Put` first
+takes cheap read latches down and a write latch only on the leaf (level 0). A leaf
+root gets the write latch at once. `sync.RWMutex` cannot turn a read latch into a
+write latch, so after taking any latch the code checks the page's kind and level
+again: the root can stop being a leaf while a `Put` waits for it.
+
+```
+optimistic Put(k)                       pessimistic Put(k)  (only if the leaf was full)
+  R root                                  W root      safe? let go of everything above
+  R level 1, let go of root               W level 1   safe? let go of the root
+  W leaf, let go of level 1               W leaf      safe? insert, done
+  fits? insert, commit, done              full: split with the latches held, all its
+  full? let go, start again  -------->    pages (old and new) in ONE mini-transaction
+```
+
+A node is **safe** when a change below it cannot make it split:
+
+```
+node      safe when                                  why
+leaf      the new entry fits (or the key is there)   then the leaf itself will not split
+internal  FreeSpace >= 1008 bytes                    a child split pushes up one separator,
+(root     = EntrySize(MaxKeySize)                    and it can be as long as the longest
+too)      = 4 slot + 1000 key + 4 child id           key allowed
+```
+
+A parent with 600 free bytes looks roomy for a 20-byte key, but a leaf split may
+push up a 1000-byte separator. `Delete` is optimistic only: nothing merges.
+
+**Scans move right.** A scan holds no latch or pin between `Next` calls (C3). To
+refill, it latches the leaf it read last, takes keys greater than its last key, and
+follows the leaf's next pointer, one leaf latch at a time. This is the B-link
+**move right** idea. It is safe here because of **no merges**: a split keeps the
+lower half in place and moves the upper half to a **new right sibling**, so every
+key above the last one is in this leaf or to its right; data changes never free a
+page, so the remembered page id still names this tree's leaf; only the root
+changes kind, and if the remembered page is no longer a leaf, the scan descends
+again from the root by its last key. With merges, keys could move **left**, past
+the scan. A crabbing scan ends only when a refill finds nothing new, so it also
+sees keys added after the last leaf it read; a coarse scan stops at the last leaf.
+
+**No deadlock.** Latches are always taken top-down, and leaves left to right; a
+scan holds one leaf at a time. A test records every latch of 4,000 mixed
+operations (33,830 latches) and fails if one is taken at or above a level already
+held, or with nothing held unless it is the root (or a leaf, for a scan).
+
+**One tree operation per mini-transaction.** A mini-transaction (MTR, `0x0C`)
+keeps its write latches until `Commit`, so a second `PutMTR` in the same MTR would
+start at the root while holding the first one's leaf: a latch taken bottom-up.
+One reader closes the cycle:
+
+```
+MTR m:   PutMTR(k1)   leaf A write-latched until Commit
+Get(k0): read-latches the root, waits for leaf A
+MTR m:   PutMTR(k2)   a split needs W root, waits for the Get  -> deadlock
+```
+
+So in crabbing mode `PutMTR` and `DeleteMTR` first ask the MTR how many pages it
+latches (`MTR.Latches()`, new in `bufpool`) and, if any, refuse with
+`ErrMTRHoldsLatches` before touching a page. That also covers latches the caller
+took itself (rule C4: never enter a tree holding other latches). Pages the caller
+only **pinned** (`m.Fetch`, no latch) are fine: when the tree latched such a page
+and lets go of it unchanged (a full leaf before the restart, a delete that found
+nothing), the new `MTR.Unlatch` hands back only the latch, and the caller keeps its
+pin and its frame. `Coarse` still allows many calls per MTR: its MTR holds the tree
+lock until `Commit`.
+
+**Sizing the pool.** `Fetch` never waits for a free frame (`ErrNoFreeFrame`,
+`0x0C`), so the pool must cover everything pinned at one moment. A `Get`, a scan
+refill, `Validate` or an optimistic `Put`/`Delete` pins at most 2 frames (parent
+and child during the hand-over). A pessimistic `Put` on a tree of height h pins at
+most `MinFrames(h)` = 2h+1: h latched pages on the path plus h+1 new pages when the
+split reaches the root. So:
+
+```
+frames >= writers x (2h + 1) + readers x 2   (+ pages the callers' MTRs pinned)
+```
+
+It is a safe bound, not a tight one (two writers that both keep the root take
+turns). The `0x0C` stress rule, goroutines x (h + 3), is too small for crabbing
+once h > 2. A test runs every operation but a split through exactly 2 frames on a
+height-3 tree, and shows a `Get` through 1 frame and a leaf split through 2 fail
+with `ErrNoFreeFrame`. The stress tests size their pools by the rule and check the
+final height: 8 writers and 4 readers up to height 5 get 96 frames.
+
+**What real engines go further with.** Lehman and Yao's **B-link tree** (1981)
+gives **every** node a right-link and a **high key** (the largest key it may hold).
+A reader whose key is above a node's high key knows the node split under it and
+follows the right-link, so it needs no coupling. ScuteDB has right-links only on
+leaves and no high keys: scans can move right, but a point lookup cannot tell its
+key moved away, so descents must couple.
+
+- **Postgres** (`nbtree`) is a Lehman–Yao tree. It holds one page lock at a time
+  while descending and moves right when a split got there first. It never merges
+  half-full pages; VACUUM deletes only empty ones, in two careful stages.
+- **InnoDB** has one rw-latch per index plus a latch per page. A change that may
+  split takes the index latch in **SX** mode (MySQL 5.7+): readers still pass, one
+  structure change at a time (before 5.7, **X**, like our `Coarse` writer). Its
+  mini-transactions also keep page latches until commit, and it merges pages.
+- **SQLite** lets one writer change a file at a time, so its B-tree needs no
+  crabbing; in WAL mode readers keep reading a snapshot meanwhile.
+
+**Benchmark.** `make demo-crabbing` on this 10-CPU laptop (Apple M1 Pro), shared
+with other jobs (load average 4 to 5 during the run). Thousands of operations per
+second, best of 3, a fresh tree of 100,000 8-byte keys (height 3), 400,000
+operations per cell, a pool big enough that nothing is evicted:
+
+```
+              read-heavy (95% Get)            write-heavy (80% Put)
+goroutines    coarse  crabbing  ratio         coarse  crabbing  ratio    pool only
+1               1883      1684  0.89x            765       779  1.02x         8161
+2               1491      1499  1.01x            631       939  1.49x         1738
+4                970       804  0.83x            586       560  0.96x          946
+8                801       620  0.77x            676       426  0.63x          748
+```
+
+The honest result: crabbing wins only with two writers (1.49x; an earlier run at
+load average 17 gave 1.36x), costs a little alone (a latch per level instead of one
+lock), and **loses** from 4 goroutines on. The last column says why: the pool
+alone, doing the 3 `Fetch`+`Unpin` pairs one `Get` costs, falls from 8.2 to 0.75
+million a second once goroutines share its one mutex (`0x0C`). Removing the tree
+lock moved the queue into the pool; Postgres avoids it with an atomic pin count per
+buffer and a clock sweep. `go test -bench CoarseVsCrabbing` gives the same shape
+(write-heavy, 2 goroutines: 2,153 ns per op coarse, 1,397 crabbing).
+
+**How strong are the tests?** 51 existing `disktree` tests and both fuzz targets
+run in **both** modes; tests of the coarse split's re-read checks, of several tree
+calls in one MTR, or of write-through pools stay coarse-only. 34 new tests, among
+them: 8 writers putting 4,800 keys into shared leaves while 4 readers run `Get`s
+and scans that check every key written before they started; a deadlock watchdog
+(12 goroutines, 18,000 mixed operations); a second `PutMTR` or `DeleteMTR` refused
+while a `Get`, `Validate` or scan is parked on the MTR's leaf; a `PutMTR` whose
+caller only pinned the full leaf, checked at the restart while a `Get` reads that
+leaf. Hooks, never sleeps, force the interleavings.
+
+The package takes 9 s (`go test -cover`, measured at load average above 20);
+coverage 97.0%, `bufpool` 99.9%. 32 planted bugs, all caught. The first 13: parent
+let go before the child is latched; the safe rule at `> 1008`, or sized by the new
+key; ancestors never let go; no kind re-check on the root; a level check of `>`
+instead of `!=`; a scan trusting its old page, or stopping at the last leaf; a read
+latch where a write latch belongs; no self-loop guard; the leaf kept latched into
+the pessimistic pass; `Validate` without the root latch; crabbing allowed on a
+write-through pool. The review added 19 more, among them: the caller's pinned leaf
+kept write-latched into the restart (the original bug); no refusal of a second
+`PutMTR` or `DeleteMTR`; `Unlatch` that keeps the latch or lets go of a changed
+page; a caller's pin dropped; the root kept after it split; a refill that forgets
+or misplaces its last leaf; a split plan that climbs past its path and panics.
+
+**Known limits:**
+
+- Crabbing refuses a write-through pool (`ErrBadOptions`). A write-through `Unpin`
+  writes the page under its read latch, and crabbing unpins a parent while it holds
+  a child: a latch taken bottom-up.
+- One tree operation per MTR in crabbing mode (`ErrMTRHoldsLatches`). Changing
+  several keys of one tree atomically needs a `Coarse` tree for now.
+- Every operation passes the root latch, and the pool has one replacer mutex.
+- `Validate` in crabbing mode holds the root's read latch for its whole walk, so
+  every split waits for it (a pessimistic pass starts with a write latch on the
+  root).
+- A scan is not a snapshot. It sees keys added ahead of it and misses keys added
+  behind it.
+
+Run it: `make demo-crabbing`.
+
+### Phase B in one paragraph
+
+Five steps moved the tree from memory onto disk and made it safe to share.
+`nodepage` gives a tree node a byte layout that fits one 4 KB page. `pagestore`
+owns the file: page 0 says where the root is, freed pages go on a free list,
+and a checkpoint is the moment everything is forced onto the disk. `bufpool`
+keeps a few pages in memory so the tree does not go to the file for every
+read, and picks which page to throw out when it is full. `0x0C` makes the pool
+and the tree safe for many goroutines: a latch (a short lock) on every page,
+one agreed lock order, and mini-transactions that change several pages all or
+nothing. `0x0D` adds latch crabbing, where each operation latches only the
+pages it walks through.
+
+**In short:** the index now lives in a file, survives a restart, and can be
+used by many goroutines at once.
+
+What is still missing: the tree stores plain bytes. Nothing says what a row
+is, what its columns are, or which tables exist. Phase C adds that.
+
+### Known gaps at the end of Phase B
+
+Deliberate, each one is a later step:
+
+- ~~The tree stores bytes; nothing knows what a row or a table is~~ → fixed in `0x0E` (rows, schema, catalog)
+- ~~Rows have no home on disk and no address~~ → fixed in `0x0F` (heap file, RowIDs)
+- ~~Nothing ties an index to the rows it points at~~ → fixed in `0x10` (tables)
+- The file is only whole after a clean checkpoint or close → `0x14` (write-ahead log)
+- A torn page is not detected: the header holds no checksum → `0x13`
+- Latch crabbing loses from 4 goroutines on, because every page fetch still takes the pool's one lock → not planned yet
+
+---
+
+## Phase C — A real data store
+
+### `0x0E` Records, schema, and types
+
+Until now a page stored keys and row ids. This step defines what a **row** is: a
+list of typed values turned into bytes. It also adds the **catalog**, the list of
+tables that says what each row's bytes mean.
+
+In short: a row is a small header, a null bitmap, a fixed area where every number
+has a fixed seat, and a tail of strings. Every row says which schema version
+wrote it, so old rows still read correctly after `ADD COLUMN` and `DROP COLUMN`.
+
+**Five types.** `int64`, `float64`, `bool`, `text`, `bytes`. A `record.Value` holds
+one of them, or a NULL of one of them. A **schema** is a version number plus a
+list of columns. Each column has an id, a name, a type, NULL or NOT NULL, and an
+optional default.
+
+**The row, byte by byte.** `users(id int64 NOT NULL, name text, age int64,
+score float64, active bool NOT NULL, avatar bytes)` holding
+`(42, "suhail", NULL, 9.1, true, x'cafe')` is 42 bytes. Real output of
+`make demo-record`:
+
+```
+bytes 0..1    0001               schema version
+bytes 2..3    0006               column count
+byte  4       04                 null bitmap ..N...--  (age is NULL)
+bytes 5..12   000000000000002a   id = 42
+bytes 13..20  0000000000000000   age = NULL  (seat kept, zeroed)
+bytes 21..28  4022333333333333   score = 9.1
+byte  29      01                 active = true
+bytes 30..31  0006               name ends at var byte 6
+bytes 32..33  0008               avatar ends at var byte 8
+bytes 34..39  73756861696c       name = "suhail"
+bytes 40..41  cafe               avatar = x'cafe'
+```
+
+The rule that matters: **every fixed-width column always keeps its seat**, even
+when it is NULL. So `score` is at byte 21 in every row of this schema, whatever
+the strings hold. Strings live at the end, and each one has a 2-byte **end
+offset**, so string *k* is the bytes between end *k-1* and end *k*.
+
+`0x04` made a NULL cost zero bytes. Here a NULL `int64` costs 8 zero bytes. That
+is a trade: a few bytes for a column whose position never moves. An empty string
+and a NULL are still different: in the demo the two rows are both 36 bytes and
+differ in exactly 1 byte, the bitmap.
+
+`record.Field(resolve, schema, row, i)` reads one column and never touches the
+bytes of any other column. A test breaks one string's end offset and shows
+`Field` still reads every column that does not depend on it, while a full
+`Decode` reports the damage. Measured with `go test -bench` on an Apple M1 Pro,
+on a 64-column row: `Decode` of all 64 columns takes 826 ns; `Field` takes
+100 ns for column 0, 100 ns for column 62, and 134 ns for column 63 (bytes,
+which are copied out). Encoding the 42-byte row above takes 51 ns and one
+allocation; decoding it takes 93 ns.
+
+**Schema evolution.** Every row starts with the schema version that wrote it.
+`Decode` asks a **resolver** (a function from version to schema) for that old
+schema, then matches columns **by id, never by position or name**:
+
+- a column the row has and the target has: read it from the row;
+- a column added later: use its default, or NULL;
+- a column dropped since: skip its bytes.
+
+Column ids are never reused. Real demo output after `ADD country DEFAULT 'IN'`,
+`DROP age`, `ADD age text`:
+
+```
+v1  id#1 name#2 age#3 score#4 active#5 avatar#6
+v4  id#1 name#2 score#4 active#5 avatar#6 country#7 age#8
+
+the version-1 row (7, "asha", 31, 8.5, false, NULL) read as v4:
+  country  #7  "IN"   not in the row: default
+  age      #8  NULL   not in the row: NULL
+```
+
+The old `age` (31) is still in that row's bytes, but no column has id 3 any
+more, so it is skipped. The new `age` is a different column. Reading the row
+costs no rewrite: the old row is 38 bytes and stays 38 bytes until it is written
+again (36 bytes at v4).
+
+**Keys that sort as plain bytes.** An index compares keys with `bytes.Compare`
+and knows nothing about types. `record.EncodeKey(types, values)` makes that
+work for a tuple of columns:
+
+```
+NULL           00                       sorts before every value
+int64 / float  01 + 8 order-preserving bytes (sign bit flipped, from 0x03)
+bool           01 00 or 01 01
+text / bytes   01 + bytes with 00 written as 00 ff, then 00 00 at the end
+```
+
+The end marker is what makes tuples work. Gluing the raw values together sorts
+`("ab", 1)` before `("a", 9)`, which is wrong. With the marker, `"a"` ends in
+`00 00`, which is smaller than any next character, so `("a", 9)` comes first.
+No key is a prefix of another key, so `0x10` can append a 6-byte RowID and the
+order still holds (a test checks this).
+
+**The catalog.** `internal/catalog` holds every `TableDef`: id, name, the full
+list of schema versions, the primary key, the indexes (each with `Unique` and
+`Kind`, `BTree` or `Bitmap`), the heap's first page, each index's root page, and
+`NextColumnID`. DDL: `CreateTable`, `DropTable`, `AddColumn`, `DropColumn`,
+`CreateIndex`, `DropIndex`, `Lookup`. Every table needs a NOT NULL primary key,
+and it becomes a unique B-tree index named `primary` (MySQL names it `PRIMARY`).
+The checks: names are 1 to 63 ASCII letters, digits or `_`, case-insensitive and
+unique; no unknown or repeated columns; a NOT NULL column added later needs a
+default; a column used by an index cannot be dropped; a bitmap index cannot be
+unique; the primary index cannot be dropped. A refused DDL changes nothing.
+Case folding is ASCII only: `USERS` finds `users`, but the Kelvin sign `K`
+(U+212A) never finds `k`, so a look-alike name can never drop a real table.
+
+`Encode` turns the whole catalog into bytes (`SCAT`, a format byte, then every
+table). The empty catalog is 14 bytes; the demo's one-table catalog is 359.
+`Decode` checks every rule above again, plus the history rules: versions go up;
+an id keeps its name, type, NULL rule and default; a dropped id never comes
+back; a NOT NULL column added after version 1 has a default; every primary key
+column is in every version. Without the last two, bad bytes could make every
+old row unreadable, or give every old row the same primary key. It rejects
+anything else.
+
+**How the real ones do it.**
+- Postgres also gives each column a number that is never reused. Since version
+  11, `ADD COLUMN ... DEFAULT` does not rewrite the table: old rows read the
+  default from the catalog, like here. `DROP COLUMN` only marks the column
+  dropped. A NULL takes no space, so Postgres caches column offsets only up to
+  the first NULL or variable-length column.
+- MySQL InnoDB puts a list of string lengths and a null bitmap before the
+  values. Since 8.0.29 a row carries a version, so columns can be added and
+  dropped instantly.
+- SQLite starts each record with one small type code per column. Finding column
+  *k* means adding up the sizes of the *k-1* before it. Columns are matched by
+  position, which is why its `DROP COLUMN` rewrites the whole table.
+- FoundationDB and CockroachDB encode strings in keys with the same `00 -> 00 ff`
+  escape. Postgres and InnoDB instead call a compare function for each type.
+
+**How it is tested.** Both packages have 100% statement coverage. A property
+test checks 270,000 pairs of random tuples: byte order equals value order. A
+model test runs 3,000 random steps against a plain Go map: 895 schema versions,
+1,208 rows, 518,978 decode checks. A second model test runs 20,000 random DDL
+operations against a small reference (2,229 accepted, 17,771 refused, each with
+the expected error). Every cut-off of a valid catalog is rejected; of 2,520
+single-byte changes to a 504-byte catalog, 1,963 are rejected and the other 557
+decode to another valid catalog that re-encodes to exactly those bytes. Five fuzz
+targets ran with `-parallel 2`: row decode 4.36M runs in 45 s, key decode 4.88M
+in 45 s, row round trip 2.82M in 30 s, key order 3.36M in 30 s, catalog decode
+6.82M in 60 s. Thirteen planted bugs were each caught. A later review planted 39
+more that slipped past (a `>` turned into `>=`, a lock removed, a check
+skipped); each now has a test that fails on it. A removed catalog lock shows up
+as a DATA RACE in a test where every DDL method runs at once under `-race`.
+
+**Known limits.**
+- `Field` reads only its column's bytes, but finding them walks the schema's
+  column types on every call. A real engine caches that walk.
+- A row is at most 65,535 bytes and 1,600 columns (Postgres's limit). The heap
+  in `0x0F` will cap rows lower, at what fits in a page.
+- Text sorts by raw bytes: no collations, so `"Z"` sorts before `"a"`.
+- In keys, `-0` equals `0`, and every NaN is equal and sorts after `+Inf`.
+- Old schema versions are kept forever; nothing rewrites old rows yet.
+- No `RENAME`, no type change, no NULL / NOT NULL change.
+- The catalog is only bytes in memory here. `0x10` stores it in pages, and it is
+  crash-safe only after a clean checkpoint until the log arrives in `0x14`.
+
+Run it: `make demo-record`.
+
+### `0x0F` Heap file and slotted pages
+
+A table's rows need a home on disk. A **heap file** is that home: a chain of pages
+that holds rows in no order at all ("heap" means an unsorted pile). Indexes, which
+come next, will point into it. The new package is `internal/heap`. Its pages are
+`page.KindHeap` pages reached through the buffer pool.
+
+In short: each page keeps a slot directory at the front and the rows at the back; a
+row's address (its **RowID**, page plus slot) never changes, even when the row grows
+too big for its page and has to live somewhere else.
+
+**The slotted page.** The slot directory grows forward from the header; row bytes
+grow backward from the end of the page; the free gap sits in between.
+
+```
+0        16        24                                                       4096
+| header | next    | slot 0 | slot 1 | slot 2 | -> free gap <- | row 2 | row 1 | row 0 |
+| 16 B   | owner   |  8 bytes each            |                |  grows backward       |
+```
+
+- `next` (4 bytes) is the next page of the chain; 0 ends it. `owner` (4 bytes) is the
+  first page of the heap, so a page from another heap is caught at once.
+- A **slot** is 8 bytes: offset, capacity, length (2 bytes each), state, flags.
+- Every row starts with a 28-byte **tuple header** `{xmin u64, xmax u64, prev RowID,
+  head RowID}`. It is all zeros now. MVCC (`0x19`) fills it in with no format change.
+
+Three rows, from `make demo-heap`. Header bytes 8..11 say free space runs from
+`0x30` (48) to `0x0f85` (3973). Slot 0 says offset `0x0fd6`, capacity and length
+`0x2a` (42 = 28 + 14), state 1 (live):
+
+```
+0010  00 00 00 00 00 00 00 01  0f d6 00 2a 00 2a 01 00  |...........*.*..|
+0fe5  00 00 00 00 00 00 00 00  00 00 00 00 00 61 6c 69  |.............ali|
+0ff5  63 65 3a 65 6e 67 69 6e  65 65 72                 |ce:engineer|
+```
+
+**Four slot states.**
+
+```
+state      what it holds                          can a new row take it?
+free       nothing (offset, capacity 0)           yes, before any new slot
+live       a row (or a moved row's copy)          no
+tombstone  a deleted row, bytes kept              no, not until Reclaim
+moved      a 6-byte pointer to the row's copy     no
+```
+
+`Delete` makes a tombstone and keeps every byte, so an undo (`0x15`) only flips the
+state back. `Reclaim(rid)` turns it free. The layer above calls it when it is safe:
+at once without transactions, after commit with them, by vacuum with MVCC. In the
+demo, deleting bob leaves his 40 bytes in place; an insert then gets a new slot 3;
+after `Reclaim`, the next insert reuses slot 1.
+
+**Rows that grow: stable RowIDs.** `Update` always returns the original RowID.
+
+1. The new value fits the slot's **capacity** (the bytes it owns): write in place. A
+   shrink keeps the old capacity, so growing back, or an undo, never needs new space.
+2. It fits the page: give the slot a bigger area. If the free bytes are scattered,
+   **compact** first: slide every row to the page end. Bytes move; slot numbers never.
+3. It does not fit: **move** it. The copy goes to another page and starts with a
+   6-byte *origin* (its own RowID). The old slot keeps its capacity and becomes
+   *moved*: its first 6 bytes point at the copy.
+
+```
+page 1, slot 0: moved  [00 00 00 02 00 01] --> page 2, slot 1: [00 00 00 01 00 00][tuple header][alice:xx...]
+                        page 2, slot 1                          origin page 1, slot 0
+```
+
+A read follows at most one hop. A second move writes the new address into the
+**original** slot and frees the old copy, so no chain of pointers builds up. In the
+demo alice grows to 1506 bytes and moves to `{2 1}`, then to 3006 bytes and moves to
+`{3 1}`; `{2 1}` is free again and a read takes one hop.
+
+A move is **two mini-transactions** (MTRs, from `0x0C`). The first inserts the copy,
+latching only its page. The second latches the original page (and the old copy's
+page, lower page id first), checks the row is still the one it saw, and writes the
+pointer. If a delete or another move got there first, the copy is removed and the
+update starts again. Why not one MTR? The copy's page may have a lower id than the
+row's page, and rule C4 lets us hold two heap pages only in ascending order.
+
+**The free space map** (FSM) remembers, per page, how many bytes are free. It lives in
+memory and is only a **hint**: an insert picks a page from it (newest page first),
+write-latches the page, and checks again. If the page is full after all, the insert
+corrects the hint and tries another page. It asks for room for the record plus one
+new slot entry (8 bytes), so a page that refuses always drops below the ask and is
+never picked twice for the same insert. The price: a page with a free slot but only
+the bare record's room is skipped. A hint is written after the latch is let
+go. `Open` rebuilds the map by walking the chain once: in the demo, three pages read,
+and the rebuilt map equals the old one (70, 1616 and 888 free bytes).
+
+Postgres keeps its FSM on disk, in a separate `_fsm` file: a small tree with one byte
+per heap page (free space in 32-byte steps), so a big table opens without a scan.
+ScuteDB does not build that; its map costs one read per page at open.
+
+**Locks.** A heap mutex guards the chain: only one goroutine adds a page at a time,
+and adding a page (allocate, link from the old last page, first insert) is one MTR.
+Rule C4: heap mutex, then heap page latches, one at a time or by ascending page id.
+`extend` refuses (`ErrLockOrder`) if its MTR still holds any page. Each FSM number is
+an atomic counter, so writing a hint takes no lock at all. A reader of a moved row
+latches both pages in ascending id order, so it never sees a half-done move.
+
+**Scans** walk the chain and each page's slots in order. A moved row comes back under
+its original RowID, at its original slot; copies are skipped. A scan keeps at most one
+page of rows and holds no latch or pin between `Next` calls (rule C3). It resumes
+after the last slot it read on the current page, then re-reads the `next` link, so
+pages added during the scan are seen. A row that lives through the whole scan comes
+back exactly once, even while other goroutines move it.
+
+**API.** `Create`, `Open(pool, head)`, `Insert`, `Read`, `ReadTuple`, `Update`,
+`Delete`, `Reclaim`, `Scan`, `Stats`, `Validate`, `FreeSpace`, `PageImage`. Each change
+also has an MTR form (`CreateMTR`, `InsertMTR`, `UpdateMTR`, `DeleteMTR`,
+`ReclaimMTR`) so `0x14` can log it and `0x15` can attach undo with `m.SetUndo`. A heap
+change must start in an MTR that holds no page (`ErrMTRBusy`): one heap change per
+MTR. `*Heap` satisfies `storage.Engine` in autocommit. Sizes are named constants:
+`MaxRecordSize` = 4030, `TupleHeaderSize` = 28, `SlotSize` = 8, `MaxSlots` = 1024.
+
+**How full is a page?** From the demo: 113 rows with an empty payload, 29 with
+100-byte payloads, 3 with 1000-byte payloads (each row costs 8 + 28 bytes on top of
+its payload). At most 509 slots fit physically, under the cap of 1024 that keeps
+`page<<10 | slot` a valid bitmap key for `0x11`. A row over 4030 bytes gets
+`ErrRecordTooLarge`.
+
+**How others do it.**
+
+- **Postgres** has the same slotted page (4-byte *line pointers*). A row's address is
+  its `ctid` (block, offset). An UPDATE writes a new version, so the ctid changes and
+  every index gets a new entry. **HOT** (heap-only tuples) avoids that when the new
+  version fits on the same page and no indexed column changed: indexes keep pointing
+  at the old line pointer, which leads to the new version. Big values go to
+  **TOAST**: compressed, or cut into chunks in a side table. ScuteDB has no TOAST.
+- **InnoDB** (MySQL) has no heap. Rows live inside the primary key B+Tree (a
+  *clustered* index), and secondary indexes store the primary key, not an address.
+  Rows move freely during page splits; a secondary lookup pays a second tree descent.
+- **SQLite** stores each table as a B-tree keyed by rowid, with overflow pages for
+  big rows.
+
+**Tests.** 87 tests and 2 fuzz targets, 94.6% coverage, 1.5 s (12.0 s with `-race`):
+page-level edits and 40 kinds of damaged page (13 of them just one step past a limit); a model test (12 seeds x 1500 random
+operations against a map, 4-frame pool); RowIDs stable through 1200 random updates;
+reopen after `FlushAll` and checkpoint, with the same FSM; every operation cut short
+at each disk call it makes (it must leave the heap as it was); interleavings forced
+by a hook (a delete or a rival move between the two MTRs of a move); and a `-race`
+stress test: 6 writers, 2 scanners, a `Validate` loop, 60 rows that every scan must
+return exactly once. Fuzzing ran clean for 45 s each: 2,192,695 page edits and
+352,782 operation scripts. 14 planted bugs were each caught, among them a RowID
+that changes on a move, an old copy left after a second move, a shrink that lowers
+capacity, a delete that wipes a tombstone, a slot cap off by one, a stale FSM hint
+never corrected, a page latch held while taking the heap mutex, and a scan that
+stops at the old last page. A later mutation pass made 47 one-line changes to the
+code (a `<` turned into `<=`, a check, a byte wipe or a hint update dropped); each one
+now makes a named test fail.
+
+**Known limits**, each deliberate:
+
+- No TOAST: a row must fit in one page.
+- The FSM is in memory: `Open` reads every page, and picking a page looks at every
+  hint. A hint can be stale after an aborted MTR until that page is touched again.
+- If a caller aborts the MTR that writes a move's pointer, the copy stays as an
+  **orphan**: valid, counted in `Stats.Copies`, but unused. Vacuum (`0x19`) cleans it.
+  An autocommit `Update` can leave one too, but only if both its pointer write and
+  its cleanup fail (for example every frame pinned by others, a pool smaller than
+  the sizing rule). The row still reads its old value and `Update` returns the error.
+- Pages are never given back to the store (rule C2), and tombstones wait for
+  `Reclaim`.
+- Only rows that live through a whole scan are promised; a row inserted into an early
+  free slot during the scan may be missed.
+- Nothing is logged yet: the file is consistent only after a clean `FlushAll` and
+  checkpoint (rule C10).
+
+Run it: `make demo-heap`.
+
+### `0x10` Unique indexes over real data
+
+`0x0F` gave rows a home (the heap); `0x0D` gave us a B+Tree many goroutines can share.
+This step joins them. A **table** is one heap plus one or more **indexes**: disk B+Trees
+that map a key to a row's address. A **database** is one file holding every table and a
+**catalog**, the list of tables and where each one lives. New packages: `internal/table`
+and `internal/db`.
+
+In short: an index entry is the key's bytes followed by the row's 6-byte RowID; a unique
+index refuses a key, before anything is written, if any entry starts with it; one
+function keeps every index in step with the heap; the catalog is a set of ordinary heap
+rows behind a head page that never moves.
+
+**An index entry, byte by byte** (rule C7). The key is `record.EncodeKey` of the index
+columns (`0x0E`) with the RowID (page, then slot, big-endian) glued on the end; the
+tree's value is the same RowID. From `make demo-index`, the `by_email` entry of
+`bo@x.io` at RowID {2 1}:
+
+```
+01 | 62 6f 40 78 2e 69 6f | 00 00    | 00 00 00 02 00 01
+^    b  o  @  x  .  i  o    end of     page 2      slot 1
+present (00 = NULL)         the text
+```
+
+Why the RowID? Two rows may share a key value: two NULL phones now, two versions of one
+row under MVCC (`0x19`, where old versions stay for old readers). Each gets its own entry,
+and equal keys sort by RowID. Postgres 12+ does the same with the heap address.
+
+**Uniqueness by a prefix probe.** Let P = `EncodeKey(values)`. The probe scans from P to
+the first key after every key that starts with P (drop P's trailing `ff` bytes, add one
+to the last byte) and stops at the first entry that does not start with P. Any entry
+means "duplicate". A longer value cannot fool it: the encoding is *prefix-free* (`"ab"`
+ends `00 00`, `"ab\x00"` ends `00 ff 00 00`), so an entry that starts with P holds exactly
+P's values. A test checks `"ab"`, `"abc"`, `"ab\x00"`, `""` and the int64 extremes.
+
+**NULLs never collide** (the SQL rule): if any key column is NULL, there is no probe. In
+the demo two rows have phone NULL; both have entries (`00` + RowID), and a lookup of
+`phone = NULL` finds nothing. Floats keep `0x0E`'s key rules: `-0` equals `0` and NaN
+equals NaN, so a unique index refuses the second of each pair.
+
+**Insert: check everything, then write.**
+
+```
+1. encode the row and every index key (over 994 bytes = 1000 - 6: refused)
+2. probe every unique index                  -> ErrDuplicate, nothing written
+3. heap insert                               one mini-transaction (MTR, 0x0C)
+4. for each index: put key ++ RowID          one MTR each
+```
+
+A test copies every page of the heap and of three unique indexes, tries inserts that
+collide on the first, the second and the third, and finds every page byte-for-byte the
+same, the same entries, and no page allocated.
+
+**One function keeps the indexes in step** (rule C8): `maintain(indexes, rid, old keys,
+new keys)`. Insert is (none, new); delete is (old, none); update is (old, new) and skips
+each index whose key did not change; `CreateIndex` fills a new index with (none, new) per
+row. If a step fails, the same code runs backwards over the steps already done, and the
+heap change is undone. Updates never move a RowID (rule C6), so an update of non-key
+columns leaves every index page byte-identical, even when the row grows to 3,000 bytes
+and the heap moves it to another page. **Delete** removes the entries, then marks the
+slot deleted (a *tombstone*) and frees it at once, as there are no transactions yet.
+
+**Reading.** `Get(pk)`, `GetBy(index, key)`, `Scan()` (heap order) and `IndexScan(index,
+from, to)` over `[from, to)`; a shorter tuple bounds by prefix: from `("ann")` includes
+every `("ann", ...)`, to `("ann")` excludes them all. Each `Next` takes the table's read
+lock, reads one entry (refilling at most one leaf), reads the row, checks the row's key
+still equals the entry's (else skips it), and lets go: nothing is held between calls
+(rule C3), and the scan resumes strictly after its last entry. A scan is not a snapshot:
+in a test making 3 random changes after every `Next`, 129 of 1,500 rows came back twice,
+because an update moved their key ahead of the scan (the *Halloween problem*).
+
+**Locks.** Each table has a reader/writer mutex: readers share, a writer is alone. Order
+(rule C4): db mutex, table mutexes (by id), tree, heap mutex, heap page latches, pool. A
+writer does the heap step and each index step one after another, never two at once, so
+it never enters a tree while holding a heap latch. Trees are `Coarse` (`0x0C`: one
+reader/writer lock per tree, which a writer's MTR keeps until it commits). Every mutator
+takes a `*table.Ctx`; nil means autocommit now, and it will carry the transaction later.
+Pool sizing as in `0x0D`: a writer pins at most 2h + 2 frames (an index change deletes
+and puts in one MTR), a reader 2.
+
+**The checker** (rule C8) proves: every live heap row has exactly its entry in every
+index; every entry points at a live row whose key columns equal the entry's key; no two
+rows share a non-NULL unique key. It speaks only of (key, RowID) pairs, so under MVCC it
+still holds with "live row" read as "a visible version of the row".
+
+**The database file.**
+
+```
+page 0   pagestore meta: root = 1, set once at Create (rule C1)
+page 1   catalog heap head, an ordinary heap page; each row is
+         [seq u32][count u32][total u32][crc32c u32][up to 4,014 catalog bytes]
+others   more catalog pages, table heaps, index trees: all found from the catalog
+```
+
+On open the rows must agree on count, size and checksum, with each piece there once. The
+head never moves: a test grows the catalog to 12,854 bytes (24 tables, 4 rows), shrinks
+it to 549 (1 row), reopens, and the head is page 1 throughout. SQLite keeps its
+`sqlite_schema` table on page 1 the same way; Postgres keeps its catalog in heap tables.
+
+**DDL** (`CreateTable`, `DropTable`, `CreateIndex`, `DropIndex`) is not transactional
+here: run it when nothing else is in flight. Each one changes the catalog in memory,
+builds or drops pages, rewrites the catalog rows, then checkpoints. On failure the
+catalog is decoded again from the last stored bytes, which are written back
+(`ErrBroken` if that fails too); if only the checkpoint fails, the change stands and the
+error is `ErrNotDurable`. Dropping is the only place pages are freed (rule C2).
+`Checkpoint` takes every table's write lock, flushes the pool, then checkpoints the
+store. `Check` adds **page accounting**: every allocated page has exactly one owner.
+
+**Write amplification** is how many pages one insert changes or writes. Demo, 20,000
+inserts, keys in scrambled order; "changes" are the pages in the insert's MTRs, which is
+what the log will record from `0x14`:
+
+```
+secondary   page changes per insert      pages written per insert
+indexes     heap   indexes   total       write-through   write-back, 64 frames
+0           1.03   1.02      2.05        2.05            0.040
+1           1.03   2.05      3.08        3.08            0.697
+2           1.03   3.08      4.10        4.10            1.788
+3           1.03   4.10      5.13        5.13            2.748
+```
+
+Each table always has its primary key index, so "0" is one tree. Every index adds one
+changed page per insert; write-back hides it only while the hot pages fit in the pool.
+
+**Point lookup, unique index vs full scan**, 100,000 rows, best of 3 runs. The table
+has 5,479 pages: 2,703 heap, 1,248 primary index, 1,528 `by_email`. A heap scan reads
+each heap page twice (once for its rows, once more to see rows added since), so 5,406.
+
+```
+pool          by index                          full scan                          ratio
+8192 frames   1.1 us, 4 page fetches            15,151 us, 5,406 page fetches      13,381x
+256 frames    10.6 us, 11,337 misses in 6,000   27,490 us, 40,541 misses in 15     2,584x
+```
+
+`go test -bench` agrees: 1,698 ns per index lookup, 17.3 ms per scan (Apple M1 Pro,
+shared with other jobs, load average about 11).
+
+**How others do it.** Postgres checks in `_bt_check_unique`: it finds the equal keys and
+asks whether their heap rows are still live; NULLs are distinct unless the index says
+`NULLS NOT DISTINCT` (version 15). InnoDB secondary indexes store the primary key, not
+an address, and check uniqueness under row locks. SQLite's unique index is a B-tree of
+(columns, rowid).
+
+**How strong are the tests?** `table`: 82 tests, 98.1% coverage; `db`: 19 tests,
+94.1%. A model test runs 3 seeds x 700 random inserts, updates,
+deletes and duplicates against a Go map through a 16-frame pool (300,896 evictions,
+trees up to height 4), checker after every step; another mixes DDL, rows and 15 reopens.
+Every table write is cut short at each disk call and each step, every DDL at each disk
+call: each leaves the before or after state, and a reopen matches. Fuzzing, 60 s each:
+329,551 operation scripts, 4,842,615 catalog chunk sets, 3,988 damaged files, no
+failure. 20 planted bugs were all caught, among them: a probe after the heap write, an
+entry without its RowID, a rollback that skips earlier indexes, a scan that keeps its
+lock or skips the recheck, chunks joined out of order, a checkpoint without a flush.
+
+**What review found.** Three independent checkers had to reproduce each claimed bug.
+Two were confirmed. **The problem:** in a write-through pool, a page write that failed
+inside a mini-transaction's commit was treated as "the change never happened", though
+the change was already in memory, so a failed insert could leave a heap row with no
+index entry. **The fix:** the table now treats such a failure as "the change happened",
+and undoes it the normal way. **The problem:** `Check` counted each table's pages one
+table at a time, so a page added to an already counted table looked like it had no
+owner, and a healthy database was called corrupt. **The fix:** `Check` holds every
+table still, in id order, for the whole check. Seven new tests fail on the old code and
+pass now.
+
+**Known limits**, each deliberate:
+
+- Consistent after a crash only if a clean `Checkpoint` or `Close` came last (rule
+  C10). Nothing is logged until `0x14`.
+- No transactions: a failed write is undone by hand; if the undo fails too, the error
+  says so and `Check` shows the damage.
+- Only unique B-tree indexes; non-unique and bitmap ones come in `0x11`.
+- One writer per table at a time; `CreateIndex` holds the write lock while it fills.
+- Scans are not snapshots (above).
+- Every DDL rewrites the whole catalog; catalog pages are never freed.
+- A page whose free fails is tried again at once and at `Close`; if both fail, it stays
+  allocated and `Check` reports it after a reopen.
+- Keys are at most 994 bytes.
+
+Run it: `make demo-index`.
+
+### `0x11` Non-unique indexes — lists and bitmaps
+
+Until now every secondary index was unique: one key, one row. Real columns are
+not like that. Many orders share one `status`; many people share one `city`.
+This step adds the two classic ways to index such a column. A **list index**
+is a B+Tree that stores one entry per row, duplicates and all. A **bitmap
+index** keeps, for each value, the set of rows that have it, as a roaring
+bitmap (built in `0x11-core`). Bitmaps can then be combined with AND, OR and
+AND NOT to answer questions with several conditions at once.
+
+**In short:** a non-unique B+Tree index is the unique index minus the
+uniqueness check. A bitmap index maps each value to a bitmap of row numbers,
+lives in memory, and is rebuilt from the table when the database opens. Several
+bitmaps combine in microseconds, and the result comes back in heap order.
+
+**Value lists: the same entry, no check.** Since `0x10` every index entry has
+been `EncodeKey(values) ++ RowID` (6 bytes: page u32, slot u16). A unique index
+probes for the key before it inserts. A non-unique index simply skips the
+probe. Two rows with the same key are still two different entries, because
+their RowIDs differ, and they sort by RowID inside the key:
+
+```
+key "open"                         RowID
+01 6f 70 65 6e 00 00               00 00 00 02  00 00     page 2, slot 0
+01 6f 70 65 6e 00 00               00 00 00 02  00 02     page 2, slot 2
+01 6f 70 65 6e 00 00               00 00 00 02  00 04     page 2, slot 4
+```
+
+(`make demo-bitmap` prints exactly these bytes.) A lookup is a range scan from
+the key to the key's *successor* (the shortest byte string that sorts after
+every string starting with the key). `Lookup(index, values...)` does this. With
+fewer values than index columns it is a prefix lookup: `(name)` on an index of
+`(name, code)` finds every code. Postgres 12 and later store duplicates this
+way too (the heap TID is part of the key). MySQL's InnoDB appends the primary
+key instead. SQLite appends the rowid.
+
+`GetBy` (one row) now refuses a non-unique index with `ErrNotUnique`.
+
+**Bitmap index: value to row set.** A bitmap index is a Go map from the
+encoded key to a `*bitmap.Bitmap`. Each row is one number:
+
+```
+RowID (page 3, slot 7)  ->  3 << 10 | 7  =  3 x 1024 + 7  =  3079
+```
+
+The heap allows at most 1024 slots per page, so 10 bits hold the slot. One
+roaring container covers 65,536 numbers, which is 64 heap pages. `RowBit` and
+`RowAt` convert both ways. A value with no rows left is deleted from the map,
+so the index never holds an empty bitmap. NULL is a value like any other: both
+new kinds index it, and `Eq(index, NULL)` means `IS NULL`.
+
+**One maintenance function.** Insert, Update, Delete, their rollbacks, and
+`AddIndex`'s backfill all go through `maintain`. For a tree it deletes and puts
+entries in one mini-transaction; for a bitmap it removes and adds one bit. The
+bitmap step checks first that the old bit is there and the new one is not, so a
+refused change leaves nothing half done. Tests make every index step fail in
+turn and check that the rows and every index (bitmaps included) are as before.
+
+**In memory, rebuilt on open.** A bitmap index has no pages: its catalog root
+is 0. `table.Open` rebuilds all bitmap indexes of a table in one heap scan.
+This is a trade-off. Opening costs a scan, but there is nothing to log, flush
+or recover. Oracle does the other thing and stores bitmap indexes on disk.
+Later steps keep the promise in DESIGN: abort (`0x15`) undoes bitmap changes in
+memory, recovery (`0x16`) rebuilds them after undo, and under MVCC (`0x19`)
+each hit is rechecked against the visible row version.
+
+**Several conditions at once.** Expressions are built from `Eq`, `In`, `And`,
+`Or` and `AndNot`:
+
+```go
+e := table.AndNot(
+    table.And(table.Eq("bm_status", shipped), table.In("bm_region", r2, r5)),
+    table.Eq("bm_gift", true))
+```
+
+`Match` turns each `Eq` into a bitmap and folds them with the bitmap set
+operations. An `Eq` on a bitmap index copies that value's bitmap. An `Eq` on a
+B+Tree index (unique or not) scans the key's range and adds each RowID to a new
+bitmap, just like a Postgres *Bitmap Index Scan*. So a tree index and a bitmap
+index can be mixed in one expression. `MatchIDs` returns the RowIDs in heap
+order (page, then slot). `Select` returns the rows: it reads each row from the
+heap and **rechecks** it against the expression, because the row may have
+changed after the bitmap was built (Postgres calls this the *recheck*). Rows
+that start matching later are not added.
+
+**Scans hold nothing between calls.** A `Lookup` or `IndexScan` on a bitmap
+index takes the table's read lock for one `Next`, then lets go. To resume it
+looks the value's bitmap up again and calls `Iterator.SeekAfter(last)`. That
+never repeats a row and never skips one that stayed matching. `SeekAfter`
+handles the largest possible value instead of wrapping to 0. A test changes the
+value under an open scan thousands of times (deletes, moves, inserts, a
+container switching shape) and checks no duplicates, ascending RowIDs, and that
+every row matching for the whole scan came back.
+
+**Numbers.** `make demo-bitmap`: 200,000 orders, a 16,384-frame pool (so
+everything is cached), Apple M1 Pro shared with other jobs. Sizes:
+
+```
+index         kind     values  entries   bytes       bytes/row
+bm_status     bitmap        4  200,000     407,056     2.04    780 array containers
+bt_status     btree         4  200,000   9,609,216    48.05    2,346 pages
+bm_customer   bitmap   50,000  200,000   2,650,000    13.25    200,000 array containers
+bt_customer   btree    50,000  200,000   8,458,240    42.29    2,065 pages
+```
+
+The bitmap is 24 times smaller for 4 values, 3 times for 50,000. With 50,000
+values almost every row is alone in its container and pays a 9-byte header.
+The table's rows are about 35 per page and the heap's pages are spread over
+page ids 2 to 12,464, because the six trees take pages in between. So one
+64-page container sees only about 28 heap pages, under 4096 rows, and every
+container stays an array.
+
+Time to find the RowIDs of every match (best of 3):
+
+```
+                                         bitmap     B+Tree list   full scan
+status = 'shipped' (50,000 rows)         188 us       2,539 us    33,970 us
+customer = 12345 (4 rows)                0.2 us         0.9 us    33,856 us
+status AND region IN (2) AND NOT gift    295 us       2,810 us    34,175 us   (7,970 rows)
+```
+
+The last line's middle column takes `status` from the B+Tree index and the
+rest from bitmaps. `go test -bench . ./internal/table/` on 100,000 rows gives
+the same shape: 86 us vs 1.23 ms vs 16.2 ms for one low-cardinality value.
+
+Open with 4 bitmap indexes took 439 ms; open after dropping them 302 ms. So the
+rebuild costs about 137 ms per 200,000 rows here.
+
+**The checker.** `Check` was written MVCC-proof in `0x10`: every live row has
+its entries, and every entry points at a live row whose key matches. It now
+covers every kind. For bitmaps it also refuses an empty bitmap and a number
+past the last possible page. A random model test runs 600 steps per seed (3
+seeds; 250 steps on a smaller pool under `-short`, so it still evicts) on a table with a unique index, two list indexes and three bitmap
+indexes, runs `Check` after every step, compares lookups and 360 random
+expressions with a Go map, and reopens the table 12 times to compare the
+rebuilt bitmaps byte for byte. A fuzzer builds random expressions and compares
+`Match` and `Select` with a full scan: 39,255 inputs in 60 s, no failure.
+A second one damages bytes of a database file with bitmap indexes and opens
+it: 7,752 inputs in 60 s, no panic.
+
+**Bitmap fixes from review.** `Decode` now checks every byte before it
+allocates anything: a 2,000-container input with a flaw at the end makes no
+allocation (before: one per container). `And` and `AndNot` give back an array's
+spare room when it shrinks to under half: the values move to a new array of
+exactly the right size, so the old one can be freed. The list of containers
+does the same. A nil `*Bitmap` acts as the empty
+set. The Decode fuzzer ran 5,523,557 inputs in 60 s after the change.
+
+**Fixes from the second review.** Dropping a table that has a bitmap index
+used to free none of its pages: `Drop` emptied the bitmap first, and the page
+walk then mistook the bitmap index for a tree and read page 0. The code now asks
+the index *kind*, never whether its map is empty. `Create` now clears any root
+page a caller put on a bitmap index, as `AddIndex` already did, so the
+definition it hands back always reopens.
+
+**Tests have teeth.** Seventeen planted bugs, one at a time, each made a test
+fail, and a second review found 21 more that no test caught (a missing table
+lock in `Match`, off-by-one slot and page limits, a scan that drops the RowID
+from its key, an AND that keeps going after it is empty, array trims that keep
+the old memory). Each now has a test that fails when the bug is put back. The
+first seventeen include a bitmap scan that keeps the last RowID of the previous value,
+AND NOT run as AND, an OR that stops at an empty first argument, a `Select`
+without its recheck, `RowBit` using `page<<16`, `Open` skipping the rebuild, and
+a checker that accepts an empty bitmap.
+
+**Known limits.**
+
+- Bitmap indexes are rebuilt on every open: about 0.7 ms per 1,000 rows here.
+- An ordered scan of a bitmap index finds the next value by looking at every
+  value, so it suits few distinct values. Equality lookups go straight to the
+  value.
+- `Select` builds the whole result bitmap first (about 2 bytes per matching
+  row), like Postgres, instead of streaming one page at a time.
+- Interleaved page ids dilute containers, as above. A per-table page range or
+  a page-number map would fix it.
+- No range predicates in row expressions; the planner of `0x12` handles ranges through index scans.
+
+### `0x12` CRUD and query operators
+
+Until now you had to tell the engine *how* to find rows: "scan this table",
+"look in that index". This step lets you say *what* you want instead: "rows
+where `customer = 12345` and `amount > 9000`". A small **planner** (the part
+that decides how to run a query) picks the cheapest way it knows, builds a
+chain of small **operators** (each does one job), and hands rows back one at a
+time. There is still no SQL text: a query is a Go value.
+
+**In short:** `internal/exec` holds the operators (`SeqScan`, `IndexScan`,
+`BitmapAnd`, `Filter`, `Project`, `Limit`), the conditions, the planner and
+`Explain`. `internal/db` gains `tx := db.Begin()` with
+`Insert/Get/Select/Update/Delete/Commit`. A scan of a million rows keeps about
+one page of rows in memory, not the table.
+
+**The Volcano model: one row at a time.** Every operator has the same three
+calls: `Next()` (move to the next row; false at the end), `Row()` (the current
+row) and `Close()`. An operator gets its rows by calling `Next()` on the
+operator under it. Think of a line of people passing buckets: nobody holds
+more than one bucket. This design is called the **Volcano** (or iterator)
+model, after the 1994 research system that made it popular. Postgres, MySQL
+and SQLite all run queries this way.
+
+```
+Limit 5                          <- stops asking after 5 rows
+  -> Filter (amount > 9990)      <- drops rows that fail the condition
+    -> SeqScan orders            <- reads the table, row by row
+```
+
+The six operators:
+
+| Operator | What it does |
+|---|---|
+| `SeqScan` | reads every row of the table, in heap order |
+| `IndexScan` | walks one B+Tree index between two keys, then fetches each row |
+| `BitmapAnd` | ANDs the bitmaps of several `column = value` conditions (from `0x11`), then fetches the rows |
+| `Filter` | passes on only the rows that meet every condition |
+| `Project` | keeps only the columns you asked for |
+| `Limit` | stops after N rows |
+
+**Conditions (predicates).** A condition is `column op constant`, where `op` is
+one of `=`, `<`, `<=`, `>`, `>=`. Several conditions are joined with AND. There
+is no OR and no `!=` at this level. Column names are matched without regard to
+case. A condition whose value has the wrong type for its column is refused
+before anything is read (`ErrBadPredicate`). **NULL never matches**: `age = NULL`
+is false for every row, as in SQL. (The row expressions of `0x11` can still ask
+for `IS NULL` through a bitmap index.)
+
+**From a condition to an index range.** An index is sorted by key. So
+`customer >= 500 AND customer < 600` is one continuous stretch of the index,
+and the scan only needs a first key and a last key:
+
+```
+condition            first key (inclusive)       last key (exclusive)
+c = 500              key(500)                    successor(key(500))
+c >= 500             key(500)                    end of index
+c >  500             successor(key(500))         end of index
+c <  600             first non-NULL key          key(600)
+c <= 600             first non-NULL key          successor(key(600))
+```
+
+`successor(k)` is the shortest byte string that sorts after every key starting
+with `k`. It is how "greater than" and "less than or equal" become plain byte
+bounds. The "first non-NULL key" matters: NULLs sort first in an index, and a
+range condition must not return them. Two lower bounds on the same column
+(`c > 5 AND c >= 9`) are merged into the tighter one; the same for upper
+bounds. On an index over `(a, b)`, equalities must come first: `a = 1 AND b > 7`
+uses both columns, `b > 7` alone uses none.
+
+**The planner.** It is rule-based: it has no statistics about the data. It
+looks at every index and gives each one a class:
+
+| Class | The index can answer... | Example |
+|---|---|---|
+| 3 | equality on every column of a **unique** index (one row at most) | `id = 424242` |
+| 2 | equality on one or more leading columns | `customer = 12345` |
+| 1 | only a range on the leading column | `customer < 600` |
+
+The highest class wins. Ties go to more equal columns, then to having a range
+as well, then to a B+Tree over a bitmap, then to a unique index. One extra
+rule: when two or more equalities each have their own index, and at least one
+of those is a bitmap index, the planner uses `BitmapAnd`, unless a single
+index already covers two or more of the equalities. Conditions that the chosen
+index does not cover are kept as a `Filter` on top. With no usable index the
+plan is `SeqScan` plus `Filter`.
+
+**Explain.** `Explain` prints the operator chain, top first. These lines are
+real output of `make demo-query` on a table of 1,000,000 orders:
+
+```
+-- point lookup by primary key: 1 rows
+IndexScan orders using primary (id = 424242)
+
+-- customer range plus a filter: 375 rows
+Filter (amount > 9000)
+  -> IndexScan orders using by_customer (customer >= 500 AND customer < 600)
+
+-- two equalities on bitmap indexes: 31,250 rows
+BitmapAnd orders (bm_status: status = "lost" AND bm_region: region = "r3")
+
+-- no usable index: 5 rows
+Limit 5
+  -> Filter (amount > 9990)
+    -> SeqScan orders
+```
+
+The tests assert the planner's choice through this text, so a change of plan
+cannot slip by unnoticed.
+
+**An index is not always faster.** Measured on the same million rows (best of
+three; 8 MB buffer pool):
+
+```
+query                                       index       seq scan       rows
+customer = 12345                              6µs      258.685ms         10
+customer in [500, 600)                      381µs      264.448ms      1,002
+customer < 10000 (10% of rows)           442.88ms      258.174ms    100,007
+```
+
+For 10 rows the index is about 43,000 times faster. For 10% of the table it is
+*slower* than reading everything. The reason: an index scan fetches rows one by
+one, in index order, which jumps all over the heap, while a sequential scan
+reads each page once. Real planners keep statistics so they can switch to a
+sequential scan at that point (the usual rule of thumb is somewhere around
+5–10% of the table). This planner has no statistics, so it always takes the
+index. That is a known limit, shown honestly in the demo.
+
+**Streaming: a million rows in constant memory.** No operator collects rows.
+A scan keeps at most one page worth of entries (one heap page or one index
+leaf) and holds **no pinned frame and no lock between two `Next()` calls**
+(rule C3 from the design notes: scans hold nothing). The demo measures it:
+
+```
+streamed 1,000,000 rows through SeqScan -> Filter -> Project in 297ms
+live heap growth, measured after a forced GC every 100,000 rows: 305.4 KB at most
+most entries buffered at once: 40 (one heap page); frames pinned between rows: 0
+for contrast, collecting all 1,000,000 rows in a slice first: +270.0 MB live after a GC
+```
+
+Timing and memory numbers make poor tests (they change from machine to
+machine), so the tests prove streaming by *structure* instead: after every
+single `Next()` they ask the pool how many frames are pinned (must be 0) and
+ask the operator how many entries it has buffered (must be at most one page),
+over a table 20 or more times bigger than a page, in a pool small enough that
+it must evict. A second test has a writer insert and update rows in between a
+scan's `Next()` calls; if the scan held the table, that test would hang.
+
+**Update and Delete with a Where.** Both work in two phases:
+
+```
+phase 1 (read):   run the plan, remember only the RowIDs of matching rows
+phase 2 (write):  for each RowID: lock the table, read the row again,
+                  check the conditions again, then change or delete it
+```
+
+Two classic problems are solved by this shape.
+
+- **The Halloween problem.** Say `UPDATE ... SET age = 59 WHERE age >= 10`
+  walks the `age` index. If rows were changed *while* the scan walked, a row
+  moved to `age = 59` would land ahead of the scan and be found again. (IBM's
+  System R team found this on Halloween 1976: a query meant to give one raise
+  kept giving raises.) Because phase 1 finishes before phase 2 starts, each row
+  is seen once. RowIDs never change (`0x0F`), so the remembered list stays
+  valid.
+- **The row changed in between.** The scan holds nothing, so another writer
+  may change or delete a row between phase 1 and phase 2. Phase 2 reads the row
+  again under the table's write lock and skips it if it is gone or no longer
+  matches. This is `UpdateRow`/`DeleteRow` in `internal/table`.
+
+All index upkeep still goes through the one `maintain` function of `0x10`, so
+every index kind stays in step. A statement stops at its first failing row and
+reports how many rows it changed before that. There is no rollback of the
+earlier rows yet; that needs undo (`0x15`). The price of phase 1 is a few bytes of
+memory per matching row.
+
+**The transaction-shaped API.** All reads and writes now go through a
+transaction handle:
+
+```go
+tx := d.Begin()
+tx.Insert("orders", row)
+r, err := tx.Get("orders", record.IntValue(424242))
+rows, err := tx.Select("orders", exec.Query{
+    Where:   []exec.Pred{exec.Gte("customer", record.IntValue(500)), exec.Lt("customer", record.IntValue(600))},
+    Columns: []string{"id", "amount"},
+    Limit:   10,
+})
+n, err := tx.Update("orders", where, exec.Set("status", record.TextValue("refunded")))
+n, err = tx.Delete("orders", exec.Eq("status", record.TextValue("refunded")))
+tx.Commit()
+```
+
+Be clear about what this is today: **the shape of a transaction, not yet the
+guarantees.** Every statement takes effect at once. `Commit()` only marks the
+handle as finished (any later call returns `ErrTxDone`); it becomes a real
+durable commit with the write-ahead log in `0x14`. `Abort()` returns
+`ErrNotSupported`, because undoing work needs the undo records of `0x15`. The
+API has its final shape now so that later steps add behaviour without changing
+every caller. `Limit: 0` means "no limit".
+
+**Two hooks for later steps.** `exec.Ctx` carries two optional callbacks, both
+do-nothing today:
+
+- `OnRead(table, index, lo, hi)` is called once before a scan reads anything,
+  with the key range it is about to read. The lock manager (`0x18`) will lock
+  that range there, which is what stops phantom rows.
+- `Visible(rowID, header)` is asked for every row before it is returned,
+  updated or deleted. MVCC (`0x19`) will answer "can this transaction see this
+  version?" there.
+
+Tests already drive both hooks: a refused `OnRead` stops every operator before
+it reads a page, and rows a hook hides are skipped by reads, updates and
+deletes alike.
+
+**What changed in older packages** (all additions; no existing test changed):
+the heap iterator remembers each row's tuple header and reports how many
+entries it has buffered; the B+Tree iterator reports the same; `table.Row`
+gains `Header`; `internal/table` gains `ScanRange` (an index scan between two
+raw keys) and `UpdateRow`/`DeleteRow` (change one row by RowID after a
+re-check under the write lock).
+
+**Run it.**
+
+```
+make demo-query            # Explain, index vs seq scan, a million-row streaming scan, update/delete by Where
+go test ./internal/exec/   # 77 tests, 97.9% of statements
+```
+
+**How it is tested.**
+
+- **Model tests.** Every plan is compared with a brute-force filter over a
+  plain Go map, on random data and random conditions, including NULLs, values
+  at both ends of the range and multi-column indexes. Random updates and
+  deletes run against the same model, and the consistency checker of `0x10`
+  (`Check`) runs after every statement.
+- **Fuzzing.** `FuzzPlansAgreeWithABruteForceFilter` builds random queries
+  from fuzzer bytes and compares plan and brute force: 1,083,597 runs in 60 s
+  with no failure.
+- **Planner tests** assert the exact `Explain` text for each rule above.
+- **Streaming and hook tests**, as described.
+- **Through the db API**: random transactions against a model across database
+  reopens; unknown tables, bad queries and a closed database give clear errors.
+- **Planted bugs.** 21 deliberate bugs were put into the code one at
+  a time (for example: `>` treated as `>=`, the limit off by one, AND run as
+  OR, an update that skips the re-check); the tests caught all 21. Two of them (an update or a delete that skips
+  the second check) slipped through at first; a new test now changes a row
+  after the scan has read it and proves the second check runs.
+- **Mutation testing.** After that, 238 small changes were made to the code
+  one at a time (a flipped comparison, a removed check, a skipped close). The
+  tests of the time caught 168 and missed 70. 43 new tests now catch 63 of
+  those. The last 7 change nothing a caller can see (for example a second,
+  harmless close of a scan that is already closed), so no test can catch them.
+- **Review.** An independent reviewer attacked query results with random
+  tables against a brute-force filter and raised three points. Two checkers
+  judged each one: none is a wrong answer under the rules of this step. All
+  three are written down under known limits below.
+
+**Known limits.**
+
+- No statistics: an index is used whenever one fits, even when a sequential
+  scan would be faster (see the 10% row above).
+- AND only; no OR, no `!=`, no joins, no sorting, no aggregates.
+- A failed multi-row update or delete keeps the rows it already changed
+  (no undo until `0x15`).
+- `Commit` and `Abort` are placeholders until `0x14` and `0x15`.
+- A query handed out before `Commit` can still be read after it. Only new
+  calls on the handle are refused. Real transactions (`0x15`) will end open
+  queries.
+- Schema changes must run alone, as in `0x10`. If an index is dropped and
+  another is created under the same name while a query is planned but not yet
+  read, that query reads the wrong index.
+- An update with two values for the same column keeps the last one. Postgres
+  refuses such a statement.
+- No isolation yet. A table scan keeps one page of rows, so it can return a
+  row that was deleted after that page was read. Isolation arrives with
+  `0x17` to `0x1A`.
+
+### Phase C in one paragraph
+
+Five steps turned an index over bytes into a small data store. `record` gives
+a row a byte format with types, NULLs and a schema version, so a column can be
+added or dropped without rewriting old rows; `catalog` is the list of tables.
+`heap` stores rows in pages under an address (a RowID) that never changes,
+even when the row grows and has to move. `table` ties the heap to its indexes:
+every change to a row and to all of its indexes goes through one function, and
+a duplicate key is refused before anything is written. `db` puts tables, their
+indexes and the catalog into one file that can be opened again. `0x11` adds
+indexes for values that repeat: value lists in a B+Tree, and bitmap indexes
+that answer several conditions at once. `exec` lets a caller say what they
+want: a planner picks a route, and small operators pass rows up one at a time.
+
+**In short:** you can create a table, add indexes, insert rows, ask for rows
+by condition, and update or delete them, and every index stays in step.
+
+What is still missing is the part that makes it safe to trust with data: a
+crash between two checkpoints can lose or tear changes, a failed statement
+cannot be undone, and two transactions can see each other's half-done work.
+Phase D adds the write-ahead log, undo, recovery, locking and versions.
+
+### Known gaps at the end of Phase C
+
+Deliberate, each one is a later step:
+
+- A torn page is not detected → `0x13` (page checksums)
+- A crash between two checkpoints can lose changes → `0x14` (write-ahead log)
+- `Commit` only marks the handle finished, `Abort` is not supported, and a failed multi-row statement keeps the rows it already changed → `0x15` (undo)
+- Nothing repairs half-done work after a crash → `0x16` (recovery)
+- No isolation between transactions → `0x17` to `0x1A` (anomalies, locking, MVCC, isolation levels)
+- Bitmap indexes live in memory and are rebuilt when the database opens → a deliberate trade-off
+- The planner has no statistics, conditions are AND only, and there is no SQL text → Phase E (query planner, server)
 
 ---
 
@@ -1356,8 +2798,16 @@ internal/
   btree/            in-memory B+Tree: search, insert, split, range scans, delete
   nodepage/         the on-disk byte layout of a B+Tree node
   pagestore/        page allocation, free list, meta page, checkpoints
-  bufpool/          buffer pool: frames, pins, dirty pages, LRU / Clock / LRU-K
-  disktree/         the B+Tree on disk: nodepage pages reached through the pool
+  bufpool/          buffer pool: frames, pins, latches, mini-transactions, LRU / Clock / LRU-K
+  disktree/         the B+Tree on disk: nodepage pages reached through the pool, coarse lock or latch crabbing
+  heap/             heap file: slotted pages, stable RowIDs, forwarding slots, free space map
+  latch/            lock striping, ordered locking, a cancellable mutex
+  record/           typed values, the row format, schema evolution, order-preserving composite keys
+  catalog/          tables, schema history, indexes, DDL checks, the catalog as bytes
+  table/            a table: heap + unique, non-unique and bitmap indexes, one maintain path, row expressions, the checker
+  bitmap/           roaring bitmap: array and bitmap containers, set operations, strict Decode
+  exec/             Volcano operators (SeqScan, IndexScan, BitmapAnd, Filter, Project, Limit), predicates, a small planner, Explain, Update/Delete by Where
+  db/               a database file: catalog rows behind a fixed head page, DDL, checkpoint, page accounting, Begin/Tx
 ```
 
 ## Conventions

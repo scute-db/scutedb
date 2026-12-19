@@ -59,6 +59,20 @@ fuzz:
 	go test ./internal/bufpool/ -run=XXX -fuzz=FuzzPoolAgreesWithAModel -fuzztime=30s
 	go test ./internal/disktree/ -run=XXX -fuzz=FuzzTreeMatchesAMap -fuzztime=30s
 	go test ./internal/disktree/ -run=XXX -fuzz=FuzzCorruptPagesNeverPanic -fuzztime=30s
+	go test ./internal/bufpool/ -run=XXX -fuzz=FuzzMiniTransactionsAgreeWithAModel -fuzztime=30s
+	go test ./internal/record/ -run=XXX -fuzz='^FuzzDecodeNeverPanicsAndAcceptsOnlyCanonicalRows$$' -fuzztime=30s
+	go test ./internal/record/ -run=XXX -fuzz='^FuzzDecodeKeyNeverPanicsAndIsStable$$' -fuzztime=30s
+	go test ./internal/catalog/ -run=XXX -fuzz='^FuzzCatalogDecodeNeverPanicsAndIsCanonical$$' -fuzztime=30s
+	go test ./internal/heap/ -run=XXX -fuzz=FuzzSlottedPageValidateNeverPanics -fuzztime=30s
+	go test ./internal/heap/ -run=XXX -fuzz=FuzzHeapMatchesAMap -fuzztime=30s
+	go test ./internal/table/ -run=XXX -fuzz='^FuzzTableAgreesWithAMap$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzCatalogChunksDecodeOnlyCanonicalInput$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenNeverPanicsOnADamagedFile$$' -fuzztime=30s
+	go test ./internal/bitmap/ -run=XXX -fuzz='^FuzzDecodeNeverPanicsAndAcceptsOnlyCanonicalBytes$$' -fuzztime=30s -fuzzminimizetime=5s
+	go test ./internal/bitmap/ -run=XXX -fuzz='^FuzzOperationsMatchAMapModel$$' -fuzztime=30s -fuzzminimizetime=5s
+	go test ./internal/table/ -run=XXX -fuzz='^FuzzMatchAgreesWithAFullScan$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenWithBitmapIndexesNeverPanics$$' -fuzztime=30s
+	go test ./internal/exec/ -run=XXX -fuzz='^FuzzPlansAgreeWithABruteForceFilter$$' -fuzztime=30s
 
 demo-nulls:
 	go run ./cmd/scutedb-demo nulls
@@ -83,3 +97,24 @@ demo-pagestore:
 
 demo-bufpool:
 	go run ./cmd/scutedb-demo bufpool
+
+demo-latch:
+	go run ./cmd/scutedb-demo latch
+
+demo-crabbing:
+	go run ./cmd/scutedb-demo crabbing
+
+demo-record:
+	go run ./cmd/scutedb-demo record
+
+demo-heap:
+	go run ./cmd/scutedb-demo heap
+
+demo-index:
+	go run ./cmd/scutedb-demo index
+
+demo-bitmap:
+	go run ./cmd/scutedb-demo bitmap
+
+demo-query:
+	go run ./cmd/scutedb-demo query
