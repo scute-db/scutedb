@@ -65,6 +65,9 @@ fuzz:
 	go test ./internal/catalog/ -run=XXX -fuzz='^FuzzCatalogDecodeNeverPanicsAndIsCanonical$$' -fuzztime=30s
 	go test ./internal/heap/ -run=XXX -fuzz=FuzzSlottedPageValidateNeverPanics -fuzztime=30s
 	go test ./internal/heap/ -run=XXX -fuzz=FuzzHeapMatchesAMap -fuzztime=30s
+	go test ./internal/table/ -run=XXX -fuzz='^FuzzTableAgreesWithAMap$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzCatalogChunksDecodeOnlyCanonicalInput$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenNeverPanicsOnADamagedFile$$' -fuzztime=30s
 
 demo-nulls:
 	go run ./cmd/scutedb-demo nulls
@@ -101,3 +104,6 @@ demo-record:
 
 demo-heap:
 	go run ./cmd/scutedb-demo heap
+
+demo-index:
+	go run ./cmd/scutedb-demo index

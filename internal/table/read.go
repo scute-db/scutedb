@@ -1,0 +1,183 @@
+package table
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+
+	"github.com/scute-db/scutedb/internal/disktree"
+	"github.com/scute-db/scutedb/internal/heap"
+	"github.com/scute-db/scutedb/internal/record"
+	"github.com/scute-db/scutedb/internal/storage"
+)
+
+func (t *Table) Get(ctx *Ctx, pk []record.Value) (Row, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.usable(); err != nil {
+		return Row{}, err
+	}
+	rid, _, vals, err := t.locate(pk)
+	if err != nil {
+		return Row{}, err
+	}
+	return Row{ID: rid, Values: vals}, nil
+}
+
+func (t *Table) GetBy(ctx *Ctx, name string, key []record.Value) (Row, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.usable(); err != nil {
+		return Row{}, err
+	}
+	ix, err := t.find(name)
+	if err != nil {
+		return Row{}, err
+	}
+	k, err := ix.encode(key)
+	if err != nil {
+		return Row{}, err
+	}
+	if k.null {
+		return Row{}, ErrNotFound
+	}
+	rid, _, vals, err := t.fetch(ix, k.prefix)
+	if err != nil {
+		return Row{}, err
+	}
+	return Row{ID: rid, Values: vals}, nil
+}
+
+type Iterator struct {
+	t    *Table
+	ix   *index
+	tree *disktree.Iterator
+	heap storage.Iterator
+	row  Row
+	key  []byte
+	err  error
+	done bool
+}
+
+func (t *Table) Scan(ctx *Ctx) (*Iterator, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.usable(); err != nil {
+		return nil, err
+	}
+	hi, err := t.heap.Scan()
+	if err != nil {
+		return nil, err
+	}
+	return &Iterator{t: t, heap: hi}, nil
+}
+
+func (ix *index) bound(vals []record.Value) ([]byte, error) {
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	if len(vals) > len(ix.types) {
+		return nil, fmt.Errorf("%w: index %q has %d columns, the bound has %d values", ErrBadKey, ix.def.Name, len(ix.types), len(vals))
+	}
+	b, err := record.EncodeKey(ix.types[:len(vals)], vals)
+	if err != nil {
+		return nil, fmt.Errorf("%w: index %q: %w", ErrBadKey, ix.def.Name, err)
+	}
+	return b, nil
+}
+
+func (t *Table) IndexScan(ctx *Ctx, name string, from, to []record.Value) (*Iterator, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.usable(); err != nil {
+		return nil, err
+	}
+	ix, err := t.find(name)
+	if err != nil {
+		return nil, err
+	}
+	lo, err := ix.bound(from)
+	if err != nil {
+		return nil, err
+	}
+	hi, err := ix.bound(to)
+	if err != nil {
+		return nil, err
+	}
+	return &Iterator{t: t, ix: ix, tree: ix.tree.Scan(lo, hi)}, nil
+}
+
+func (it *Iterator) fail(err error) bool {
+	it.err, it.done = err, true
+	it.row, it.key = Row{}, nil
+	return false
+}
+
+func (it *Iterator) Next() bool {
+	if it.done {
+		return false
+	}
+	it.t.mu.RLock()
+	defer it.t.mu.RUnlock()
+	if err := it.t.usable(); err != nil {
+		return it.fail(err)
+	}
+	if it.ix != nil {
+		return it.nextEntry()
+	}
+	if !it.heap.Next() {
+		return it.fail(it.heap.Err())
+	}
+	vals, err := it.t.decode(it.heap.Record())
+	if err != nil {
+		return it.fail(err)
+	}
+	it.row = Row{ID: it.heap.RowID(), Values: vals}
+	return true
+}
+
+func (it *Iterator) nextEntry() bool {
+	if it.ix.gone {
+		return it.fail(fmt.Errorf("%w: %q was dropped during the scan", ErrNoIndex, it.ix.def.Name))
+	}
+	for it.tree.Next() {
+		key, rid := it.tree.Key(), it.tree.RowID()
+		prefix, err := splitEntry(key, rid)
+		if err != nil {
+			return it.fail(err)
+		}
+		rec, err := it.t.heap.Read(rid)
+		if errors.Is(err, heap.ErrNoRow) {
+			continue
+		}
+		if err != nil {
+			return it.fail(err)
+		}
+		vals, err := it.t.decode(rec)
+		if err != nil {
+			return it.fail(err)
+		}
+		k, err := it.ix.key(vals)
+		if err != nil {
+			return it.fail(err)
+		}
+		if !bytes.Equal(k.prefix, prefix) {
+			continue
+		}
+		it.row, it.key = Row{ID: rid, Values: vals}, key
+		return true
+	}
+	return it.fail(it.tree.Err())
+}
+
+func (it *Iterator) Row() Row    { return it.row }
+func (it *Iterator) Key() []byte { return it.key }
+func (it *Iterator) Err() error  { return it.err }
+func (it *Iterator) Close() error {
+	it.done = true
+	it.row, it.key = Row{}, nil
+	if it.tree != nil {
+		return it.tree.Close()
+	}
+	return it.heap.Close()
+}
