@@ -324,45 +324,62 @@ func (t *Table) Insert(ctx *Ctx, vals []record.Value) (core.RowID, error) {
 	return rid, nil
 }
 
-func (t *Table) locate(pk []record.Value) (core.RowID, []byte, []record.Value, error) {
+type found struct {
+	rid  core.RowID
+	hdr  heap.TupleHeader
+	rec  []byte
+	vals []record.Value
+}
+
+func (f found) row() Row { return Row{ID: f.rid, Header: f.hdr, Values: f.vals} }
+
+func (t *Table) locate(pk []record.Value) (found, error) {
 	p := t.primary()
 	k, err := p.encode(pk)
 	if err != nil {
-		return core.RowID{}, nil, nil, err
+		return found{}, err
 	}
 	if k.null {
-		return core.RowID{}, nil, nil, ErrNotFound
+		return found{}, ErrNotFound
 	}
 	return t.fetch(p, k.prefix)
 }
 
-func (t *Table) fetch(ix *index, prefix []byte) (core.RowID, []byte, []record.Value, error) {
-	rid, found, err := ix.probe(prefix)
+func (t *Table) fetch(ix *index, prefix []byte) (found, error) {
+	rid, ok, err := ix.probe(prefix)
 	if err != nil {
-		return core.RowID{}, nil, nil, err
+		return found{}, err
 	}
-	if !found {
-		return core.RowID{}, nil, nil, ErrNotFound
+	if !ok {
+		return found{}, ErrNotFound
 	}
-	rec, err := t.heap.Read(rid)
+	f, err := t.read(rid)
 	if errors.Is(err, heap.ErrNoRow) {
-		return core.RowID{}, nil, nil, fmt.Errorf("%w: index %q points at row %v, which is not live", ErrInconsistent, ix.def.Name, rid)
+		return found{}, fmt.Errorf("%w: index %q points at row %v, which is not live", ErrInconsistent, ix.def.Name, rid)
 	}
 	if err != nil {
-		return core.RowID{}, nil, nil, err
+		return found{}, err
+	}
+	k, err := ix.key(f.vals)
+	if err != nil {
+		return found{}, err
+	}
+	if !bytes.Equal(k.prefix, prefix) {
+		return found{}, fmt.Errorf("%w: index %q points at row %v, whose key differs", ErrInconsistent, ix.def.Name, rid)
+	}
+	return f, nil
+}
+
+func (t *Table) read(rid core.RowID) (found, error) {
+	hdr, rec, err := t.heap.ReadTuple(rid)
+	if err != nil {
+		return found{}, err
 	}
 	vals, err := t.decode(rec)
 	if err != nil {
-		return core.RowID{}, nil, nil, err
+		return found{}, err
 	}
-	k, err := ix.key(vals)
-	if err != nil {
-		return core.RowID{}, nil, nil, err
-	}
-	if !bytes.Equal(k.prefix, prefix) {
-		return core.RowID{}, nil, nil, fmt.Errorf("%w: index %q points at row %v, whose key differs", ErrInconsistent, ix.def.Name, rid)
-	}
-	return rid, rec, vals, nil
+	return found{rid: rid, hdr: hdr, rec: rec, vals: vals}, nil
 }
 
 func (t *Table) Update(ctx *Ctx, pk []record.Value, vals []record.Value) error {
@@ -371,29 +388,33 @@ func (t *Table) Update(ctx *Ctx, pk []record.Value, vals []record.Value) error {
 	if err := t.usable(); err != nil {
 		return err
 	}
-	rid, oldRec, oldVals, err := t.locate(pk)
+	f, err := t.locate(pk)
 	if err != nil {
 		return err
 	}
+	return t.update(f, vals)
+}
+
+func (t *Table) update(f found, vals []record.Value) error {
 	rec, keys, err := t.prepare(vals)
 	if err != nil {
 		return err
 	}
-	old, err := keysOf(t.indexes, oldVals)
+	old, err := keysOf(t.indexes, f.vals)
 	if err != nil {
 		return err
 	}
 	if err := t.unique(keys, old); err != nil {
 		return err
 	}
-	if applied, err := t.heapUpdate(rid, rec); err != nil {
+	if applied, err := t.heapUpdate(f.rid, rec); err != nil {
 		if applied {
-			err = errors.Join(err, t.heapRestore(rid, oldRec))
+			err = errors.Join(err, t.heapRestore(f.rid, f.rec))
 		}
 		return err
 	}
-	if err := t.maintain(t.indexes, rid, old, keys); err != nil {
-		return errors.Join(err, t.heapRestore(rid, oldRec))
+	if err := t.maintain(t.indexes, f.rid, old, keys); err != nil {
+		return errors.Join(err, t.heapRestore(f.rid, f.rec))
 	}
 	t.stats.updates.Add(1)
 	return nil
@@ -405,20 +426,26 @@ func (t *Table) Delete(ctx *Ctx, pk []record.Value) error {
 	if err := t.usable(); err != nil {
 		return err
 	}
-	rid, _, oldVals, err := t.locate(pk)
+	f, err := t.locate(pk)
 	if err != nil {
 		return err
 	}
-	old, err := keysOf(t.indexes, oldVals)
+	_, err = t.remove(f)
+	return err
+}
+
+func (t *Table) remove(f found) (bool, error) {
+	rid := f.rid
+	old, err := keysOf(t.indexes, f.vals)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := t.maintain(t.indexes, rid, old, nil); err != nil {
-		return err
+		return false, err
 	}
 	applied, err := t.heapDelete(rid)
 	if !applied {
-		return errors.Join(err, t.maintain(t.indexes, rid, nil, old))
+		return false, errors.Join(err, t.maintain(t.indexes, rid, nil, old))
 	}
 	t.stats.deletes.Add(1)
 	if err != nil {
@@ -427,5 +454,51 @@ func (t *Table) Delete(ctx *Ctx, pk []record.Value) error {
 	if _, rerr := t.heapReclaim(rid); rerr != nil {
 		err = errors.Join(err, fmt.Errorf("scutedb/table: row %v is deleted but its slot was not reclaimed: %w", rid, rerr))
 	}
-	return err
+	return true, err
+}
+
+func (t *Table) lockedRow(rid core.RowID, decide func(Row) (bool, error)) (found, bool, error) {
+	if err := t.usable(); err != nil {
+		return found{}, false, err
+	}
+	f, err := t.read(rid)
+	if errors.Is(err, heap.ErrNoRow) {
+		return found{}, false, nil
+	}
+	if err != nil {
+		return found{}, false, err
+	}
+	ok, err := decide(f.row())
+	if err != nil || !ok {
+		return found{}, false, err
+	}
+	return f, true, nil
+}
+
+func (t *Table) UpdateRow(ctx *Ctx, rid core.RowID, change func(Row) ([]record.Value, bool, error)) (bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var vals []record.Value
+	f, ok, err := t.lockedRow(rid, func(r Row) (bool, error) {
+		v, ok, err := change(r)
+		vals = v
+		return ok, err
+	})
+	if err != nil || !ok {
+		return false, err
+	}
+	if err := t.update(f, vals); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (t *Table) DeleteRow(ctx *Ctx, rid core.RowID, decide func(Row) (bool, error)) (bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f, ok, err := t.lockedRow(rid, decide)
+	if err != nil || !ok {
+		return false, err
+	}
+	return t.remove(f)
 }

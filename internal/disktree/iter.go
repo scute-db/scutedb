@@ -171,10 +171,11 @@ func (it *Iterator) resume(seek []byte) (core.PageID, view, error) {
 func (it *Iterator) Key() []byte       { return it.key }
 func (it *Iterator) RowID() core.RowID { return it.rid }
 func (it *Iterator) Err() error        { return it.err }
+func (it *Iterator) Buffered() int     { return len(it.keys) - it.pos }
 
 func (it *Iterator) Close() error {
 	it.done = true
-	it.keys, it.rows = nil, nil
+	it.keys, it.rows, it.pos = nil, nil, 0
 	return nil
 }
 

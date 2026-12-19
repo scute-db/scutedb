@@ -10,6 +10,7 @@ import (
 
 type entry struct {
 	rid core.RowID
+	hdr TupleHeader
 	rec []byte
 	hop bool
 }
@@ -21,6 +22,7 @@ type Iterator struct {
 	buf  []entry
 	pos  int
 	rid  core.RowID
+	hdr  TupleHeader
 	rec  []byte
 	err  error
 	done bool
@@ -28,6 +30,14 @@ type Iterator struct {
 }
 
 func (h *Heap) Scan() (storage.Iterator, error) {
+	it, err := h.ScanTuples()
+	if err != nil {
+		return nil, err
+	}
+	return it, nil
+}
+
+func (h *Heap) ScanTuples() (*Iterator, error) {
 	if err := h.usable(); err != nil {
 		return nil, err
 	}
@@ -40,7 +50,7 @@ func (it *Iterator) Next() bool {
 			e := it.buf[it.pos]
 			it.pos++
 			if e.hop {
-				rec, err := it.h.Read(e.rid)
+				hdr, rec, err := it.h.ReadTuple(e.rid)
 				if errors.Is(err, ErrNoRow) {
 					continue
 				}
@@ -48,9 +58,9 @@ func (it *Iterator) Next() bool {
 					it.err = err
 					return false
 				}
-				e.rec = rec
+				e.hdr, e.rec = hdr, rec
 			}
-			it.rid, it.rec = e.rid, e.rec
+			it.rid, it.hdr, it.rec = e.rid, e.hdr, e.rec
 			return true
 		}
 		if it.done {
@@ -76,7 +86,8 @@ func (it *Iterator) refill() error {
 			rid := core.RowID{Page: it.page, Slot: uint16(i)}
 			switch {
 			case s.row():
-				it.buf = append(it.buf, entry{rid: rid, rec: append([]byte{}, stored(p, s)[TupleHeaderSize:]...)})
+				body := stored(p, s)
+				it.buf = append(it.buf, entry{rid: rid, hdr: readHeader(body), rec: append([]byte{}, body[TupleHeaderSize:]...)})
 			case s.state == Moved:
 				it.buf = append(it.buf, entry{rid: rid, hop: true})
 			}
@@ -103,9 +114,11 @@ func (it *Iterator) refill() error {
 	}
 }
 
-func (it *Iterator) RowID() core.RowID { return it.rid }
-func (it *Iterator) Record() []byte    { return it.rec }
-func (it *Iterator) Err() error        { return it.err }
+func (it *Iterator) RowID() core.RowID   { return it.rid }
+func (it *Iterator) Header() TupleHeader { return it.hdr }
+func (it *Iterator) Record() []byte      { return it.rec }
+func (it *Iterator) Err() error          { return it.err }
+func (it *Iterator) Buffered() int       { return len(it.buf) - it.pos }
 
 func (it *Iterator) Close() error {
 	it.done, it.buf, it.pos = true, nil, 0

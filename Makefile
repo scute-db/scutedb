@@ -72,6 +72,7 @@ fuzz:
 	go test ./internal/bitmap/ -run=XXX -fuzz='^FuzzOperationsMatchAMapModel$$' -fuzztime=30s -fuzzminimizetime=5s
 	go test ./internal/table/ -run=XXX -fuzz='^FuzzMatchAgreesWithAFullScan$$' -fuzztime=30s
 	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenWithBitmapIndexesNeverPanics$$' -fuzztime=30s
+	go test ./internal/exec/ -run=XXX -fuzz='^FuzzPlansAgreeWithABruteForceFilter$$' -fuzztime=30s
 
 demo-nulls:
 	go run ./cmd/scutedb-demo nulls
@@ -114,3 +115,6 @@ demo-index:
 
 demo-bitmap:
 	go run ./cmd/scutedb-demo bitmap
+
+demo-query:
+	go run ./cmd/scutedb-demo query

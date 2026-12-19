@@ -6,10 +6,11 @@ A *scute* is one of the bony plates that make up a turtle's shell. A shell is
 made of plates; a database file is made of pages. 
 
 
-**Status:** Phases 0, A and B complete. Phase C is under way: rows have types and a
-byte format that survives schema changes, a catalog describes every table, a
-heap file stores rows under RowIDs that never change, and tables keep unique,
-non-unique and bitmap indexes in step with their rows inside one database file.
+**Status:** Phases 0, A, B and C complete. The engine is now a real data store: typed
+rows in a heap file under RowIDs that never change, a catalog, unique,
+non-unique and bitmap indexes kept in step with the rows, and a small query
+layer (operators, a planner, Explain) behind a transaction-shaped API.
+Phase D (durability and transactions) is next.
 
 ---
 
@@ -30,6 +31,7 @@ make demo-record           # a row byte by byte, an old row under a new schema, 
 make demo-heap             # a slotted page in hex, a tombstone vs a free slot, a moved row, the FSM rebuilt
 make demo-index            # point lookup by a unique index vs a full scan over 100,000 rows
 make demo-bitmap           # low vs high cardinality: bitmap index vs B+Tree index vs full scan
+make demo-query            # Explain plans, index vs seq scan, a million-row streaming scan, update/delete by Where
 ```
 
 ---
@@ -41,7 +43,7 @@ make demo-bitmap           # low vs high cardinality: bitmap index vs B+Tree ind
 | **0** | Foundations — interfaces, the naive database, pages | **done** |
 | **A** | Bytes & the B+Tree | **done** |
 | **B** | Persistence — storage manager, buffer pool, locking | **done** |
-| C | A real data store — schema, rows, indexes | **in progress** |
+| **C** | A real data store — schema, rows, indexes | **done** |
 | D | Transactions — WAL, recovery, 2PL, MVCC | |
 | E | Beyond — LSM engine, Raft, server, query planner | |
 
@@ -2418,7 +2420,284 @@ a checker that accepts an empty bitmap.
   row), like Postgres, instead of streaming one page at a time.
 - Interleaved page ids dilute containers, as above. A per-table page range or
   a page-number map would fix it.
-- No range predicates in expressions yet; `0x12`'s planner will pick plans.
+- No range predicates in row expressions; the planner of `0x12` handles ranges through index scans.
+
+### `0x12` CRUD and query operators
+
+Until now you had to tell the engine *how* to find rows: "scan this table",
+"look in that index". This step lets you say *what* you want instead: "rows
+where `customer = 12345` and `amount > 9000`". A small **planner** (the part
+that decides how to run a query) picks the cheapest way it knows, builds a
+chain of small **operators** (each does one job), and hands rows back one at a
+time. There is still no SQL text: a query is a Go value.
+
+**In short:** `internal/exec` holds the operators (`SeqScan`, `IndexScan`,
+`BitmapAnd`, `Filter`, `Project`, `Limit`), the conditions, the planner and
+`Explain`. `internal/db` gains `tx := db.Begin()` with
+`Insert/Get/Select/Update/Delete/Commit`. A scan of a million rows keeps about
+one page of rows in memory, not the table.
+
+**The Volcano model: one row at a time.** Every operator has the same three
+calls: `Next()` (move to the next row; false at the end), `Row()` (the current
+row) and `Close()`. An operator gets its rows by calling `Next()` on the
+operator under it. Think of a line of people passing buckets: nobody holds
+more than one bucket. This design is called the **Volcano** (or iterator)
+model, after the 1994 research system that made it popular. Postgres, MySQL
+and SQLite all run queries this way.
+
+```
+Limit 5                          <- stops asking after 5 rows
+  -> Filter (amount > 9990)      <- drops rows that fail the condition
+    -> SeqScan orders            <- reads the table, row by row
+```
+
+The six operators:
+
+| Operator | What it does |
+|---|---|
+| `SeqScan` | reads every row of the table, in heap order |
+| `IndexScan` | walks one B+Tree index between two keys, then fetches each row |
+| `BitmapAnd` | ANDs the bitmaps of several `column = value` conditions (from `0x11`), then fetches the rows |
+| `Filter` | passes on only the rows that meet every condition |
+| `Project` | keeps only the columns you asked for |
+| `Limit` | stops after N rows |
+
+**Conditions (predicates).** A condition is `column op constant`, where `op` is
+one of `=`, `<`, `<=`, `>`, `>=`. Several conditions are joined with AND. There
+is no OR and no `!=` at this level. Column names are matched without regard to
+case. A condition whose value has the wrong type for its column is refused
+before anything is read (`ErrBadPredicate`). **NULL never matches**: `age = NULL`
+is false for every row, as in SQL. (The row expressions of `0x11` can still ask
+for `IS NULL` through a bitmap index.)
+
+**From a condition to an index range.** An index is sorted by key. So
+`customer >= 500 AND customer < 600` is one continuous stretch of the index,
+and the scan only needs a first key and a last key:
+
+```
+condition            first key (inclusive)       last key (exclusive)
+c = 500              key(500)                    successor(key(500))
+c >= 500             key(500)                    end of index
+c >  500             successor(key(500))         end of index
+c <  600             first non-NULL key          key(600)
+c <= 600             first non-NULL key          successor(key(600))
+```
+
+`successor(k)` is the shortest byte string that sorts after every key starting
+with `k`. It is how "greater than" and "less than or equal" become plain byte
+bounds. The "first non-NULL key" matters: NULLs sort first in an index, and a
+range condition must not return them. Two lower bounds on the same column
+(`c > 5 AND c >= 9`) are merged into the tighter one; the same for upper
+bounds. On an index over `(a, b)`, equalities must come first: `a = 1 AND b > 7`
+uses both columns, `b > 7` alone uses none.
+
+**The planner.** It is rule-based: it has no statistics about the data. It
+looks at every index and gives each one a class:
+
+| Class | The index can answer... | Example |
+|---|---|---|
+| 3 | equality on every column of a **unique** index (one row at most) | `id = 424242` |
+| 2 | equality on one or more leading columns | `customer = 12345` |
+| 1 | only a range on the leading column | `customer < 600` |
+
+The highest class wins. Ties go to more equal columns, then to having a range
+as well, then to a B+Tree over a bitmap, then to a unique index. One extra
+rule: when two or more equalities each have their own index, and at least one
+of those is a bitmap index, the planner uses `BitmapAnd`, unless a single
+index already covers two or more of the equalities. Conditions that the chosen
+index does not cover are kept as a `Filter` on top. With no usable index the
+plan is `SeqScan` plus `Filter`.
+
+**Explain.** `Explain` prints the operator chain, top first. These lines are
+real output of `make demo-query` on a table of 1,000,000 orders:
+
+```
+-- point lookup by primary key: 1 rows
+IndexScan orders using primary (id = 424242)
+
+-- customer range plus a filter: 375 rows
+Filter (amount > 9000)
+  -> IndexScan orders using by_customer (customer >= 500 AND customer < 600)
+
+-- two equalities on bitmap indexes: 31,250 rows
+BitmapAnd orders (bm_status: status = "lost" AND bm_region: region = "r3")
+
+-- no usable index: 5 rows
+Limit 5
+  -> Filter (amount > 9990)
+    -> SeqScan orders
+```
+
+The tests assert the planner's choice through this text, so a change of plan
+cannot slip by unnoticed.
+
+**An index is not always faster.** Measured on the same million rows (best of
+three; 8 MB buffer pool):
+
+```
+query                                       index       seq scan       rows
+customer = 12345                              6µs      258.685ms         10
+customer in [500, 600)                      381µs      264.448ms      1,002
+customer < 10000 (10% of rows)           442.88ms      258.174ms    100,007
+```
+
+For 10 rows the index is about 43,000 times faster. For 10% of the table it is
+*slower* than reading everything. The reason: an index scan fetches rows one by
+one, in index order, which jumps all over the heap, while a sequential scan
+reads each page once. Real planners keep statistics so they can switch to a
+sequential scan at that point (the usual rule of thumb is somewhere around
+5–10% of the table). This planner has no statistics, so it always takes the
+index. That is a known limit, shown honestly in the demo.
+
+**Streaming: a million rows in constant memory.** No operator collects rows.
+A scan keeps at most one page worth of entries (one heap page or one index
+leaf) and holds **no pinned frame and no lock between two `Next()` calls**
+(rule C3 from the design notes: scans hold nothing). The demo measures it:
+
+```
+streamed 1,000,000 rows through SeqScan -> Filter -> Project in 297ms
+live heap growth, measured after a forced GC every 100,000 rows: 305.4 KB at most
+most entries buffered at once: 40 (one heap page); frames pinned between rows: 0
+for contrast, collecting all 1,000,000 rows in a slice first: +270.0 MB live after a GC
+```
+
+Timing and memory numbers make poor tests (they change from machine to
+machine), so the tests prove streaming by *structure* instead: after every
+single `Next()` they ask the pool how many frames are pinned (must be 0) and
+ask the operator how many entries it has buffered (must be at most one page),
+over a table 20 or more times bigger than a page, in a pool small enough that
+it must evict. A second test has a writer insert and update rows in between a
+scan's `Next()` calls; if the scan held the table, that test would hang.
+
+**Update and Delete with a Where.** Both work in two phases:
+
+```
+phase 1 (read):   run the plan, remember only the RowIDs of matching rows
+phase 2 (write):  for each RowID: lock the table, read the row again,
+                  check the conditions again, then change or delete it
+```
+
+Two classic problems are solved by this shape.
+
+- **The Halloween problem.** Say `UPDATE ... SET age = 59 WHERE age >= 10`
+  walks the `age` index. If rows were changed *while* the scan walked, a row
+  moved to `age = 59` would land ahead of the scan and be found again. (IBM's
+  System R team found this on Halloween 1976: a query meant to give one raise
+  kept giving raises.) Because phase 1 finishes before phase 2 starts, each row
+  is seen once. RowIDs never change (`0x0F`), so the remembered list stays
+  valid.
+- **The row changed in between.** The scan holds nothing, so another writer
+  may change or delete a row between phase 1 and phase 2. Phase 2 reads the row
+  again under the table's write lock and skips it if it is gone or no longer
+  matches. This is `UpdateRow`/`DeleteRow` in `internal/table`.
+
+All index upkeep still goes through the one `maintain` function of `0x10`, so
+every index kind stays in step. A statement stops at its first failing row and
+reports how many rows it changed before that. There is no rollback of the
+earlier rows yet; that needs undo (`0x15`). The price of phase 1 is a few bytes of
+memory per matching row.
+
+**The transaction-shaped API.** All reads and writes now go through a
+transaction handle:
+
+```go
+tx := d.Begin()
+tx.Insert("orders", row)
+r, err := tx.Get("orders", record.IntValue(424242))
+rows, err := tx.Select("orders", exec.Query{
+    Where:   []exec.Pred{exec.Gte("customer", record.IntValue(500)), exec.Lt("customer", record.IntValue(600))},
+    Columns: []string{"id", "amount"},
+    Limit:   10,
+})
+n, err := tx.Update("orders", where, exec.Set("status", record.TextValue("refunded")))
+n, err = tx.Delete("orders", exec.Eq("status", record.TextValue("refunded")))
+tx.Commit()
+```
+
+Be clear about what this is today: **the shape of a transaction, not yet the
+guarantees.** Every statement takes effect at once. `Commit()` only marks the
+handle as finished (any later call returns `ErrTxDone`); it becomes a real
+durable commit with the write-ahead log in `0x14`. `Abort()` returns
+`ErrNotSupported`, because undoing work needs the undo records of `0x15`. The
+API has its final shape now so that later steps add behaviour without changing
+every caller. `Limit: 0` means "no limit".
+
+**Two hooks for later steps.** `exec.Ctx` carries two optional callbacks, both
+do-nothing today:
+
+- `OnRead(table, index, lo, hi)` is called once before a scan reads anything,
+  with the key range it is about to read. The lock manager (`0x18`) will lock
+  that range there, which is what stops phantom rows.
+- `Visible(rowID, header)` is asked for every row before it is returned,
+  updated or deleted. MVCC (`0x19`) will answer "can this transaction see this
+  version?" there.
+
+Tests already drive both hooks: a refused `OnRead` stops every operator before
+it reads a page, and rows a hook hides are skipped by reads, updates and
+deletes alike.
+
+**What changed in older packages** (all additions; no existing test changed):
+the heap iterator remembers each row's tuple header and reports how many
+entries it has buffered; the B+Tree iterator reports the same; `table.Row`
+gains `Header`; `internal/table` gains `ScanRange` (an index scan between two
+raw keys) and `UpdateRow`/`DeleteRow` (change one row by RowID after a
+re-check under the write lock).
+
+**Run it.**
+
+```
+make demo-query            # Explain, index vs seq scan, a million-row streaming scan, update/delete by Where
+go test ./internal/exec/   # 77 tests, 97.9% of statements
+```
+
+**How it is tested.**
+
+- **Model tests.** Every plan is compared with a brute-force filter over a
+  plain Go map, on random data and random conditions, including NULLs, values
+  at both ends of the range and multi-column indexes. Random updates and
+  deletes run against the same model, and the consistency checker of `0x10`
+  (`Check`) runs after every statement.
+- **Fuzzing.** `FuzzPlansAgreeWithABruteForceFilter` builds random queries
+  from fuzzer bytes and compares plan and brute force: 1,083,597 runs in 60 s
+  with no failure.
+- **Planner tests** assert the exact `Explain` text for each rule above.
+- **Streaming and hook tests**, as described.
+- **Through the db API**: random transactions against a model across database
+  reopens; unknown tables, bad queries and a closed database give clear errors.
+- **Planted bugs.** 21 deliberate bugs were put into the code one at
+  a time (for example: `>` treated as `>=`, the limit off by one, AND run as
+  OR, an update that skips the re-check); the tests caught all 21. Two of them (an update or a delete that skips
+  the second check) slipped through at first; a new test now changes a row
+  after the scan has read it and proves the second check runs.
+- **Mutation testing.** After that, 238 small changes were made to the code
+  one at a time (a flipped comparison, a removed check, a skipped close). The
+  tests of the time caught 168 and missed 70. 43 new tests now catch 63 of
+  those. The last 7 change nothing a caller can see (for example a second,
+  harmless close of a scan that is already closed), so no test can catch them.
+- **Review.** An independent reviewer attacked query results with random
+  tables against a brute-force filter and raised three points. Two checkers
+  judged each one: none is a wrong answer under the rules of this step. All
+  three are written down under known limits below.
+
+**Known limits.**
+
+- No statistics: an index is used whenever one fits, even when a sequential
+  scan would be faster (see the 10% row above).
+- AND only; no OR, no `!=`, no joins, no sorting, no aggregates.
+- A failed multi-row update or delete keeps the rows it already changed
+  (no undo until `0x15`).
+- `Commit` and `Abort` are placeholders until `0x14` and `0x15`.
+- A query handed out before `Commit` can still be read after it. Only new
+  calls on the handle are refused. Real transactions (`0x15`) will end open
+  queries.
+- Schema changes must run alone, as in `0x10`. If an index is dropped and
+  another is created under the same name while a query is planned but not yet
+  read, that query reads the wrong index.
+- An update with two values for the same column keeps the last one. Postgres
+  refuses such a statement.
+- No isolation yet. A table scan keeps one page of rows, so it can return a
+  row that was deleted after that page was read. Isolation arrives with
+  `0x17` to `0x1A`.
 
 ---
 
@@ -2447,7 +2726,8 @@ internal/
   catalog/          tables, schema history, indexes, DDL checks, the catalog as bytes
   table/            a table: heap + unique, non-unique and bitmap indexes, one maintain path, row expressions, the checker
   bitmap/           roaring bitmap: array and bitmap containers, set operations, strict Decode
-  db/               a database file: catalog rows behind a fixed head page, DDL, checkpoint, page accounting
+  exec/             Volcano operators (SeqScan, IndexScan, BitmapAnd, Filter, Project, Limit), predicates, a small planner, Explain, Update/Delete by Where
+  db/               a database file: catalog rows behind a fixed head page, DDL, checkpoint, page accounting, Begin/Tx
 ```
 
 ## Conventions
