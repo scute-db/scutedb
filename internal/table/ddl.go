@@ -129,11 +129,19 @@ func (t *Table) IndexPages(name string) ([]core.PageID, error) {
 	return treePages(t.pool, ix.def.Root)
 }
 
+func FreePage(pool *bufpool.Pool, id core.PageID) error {
+	m := pool.Begin()
+	if err := m.Free(id); err != nil {
+		return abort(m, err)
+	}
+	return m.Commit()
+}
+
 func freeAll(pool *bufpool.Pool, ids []core.PageID) error {
 	var failed []core.PageID
 	var errs []error
 	for _, id := range ids {
-		if err := pool.Free(id); err != nil {
+		if err := FreePage(pool, id); err != nil {
 			failed, errs = append(failed, id), append(errs, err)
 		}
 	}

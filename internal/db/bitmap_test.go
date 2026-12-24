@@ -135,7 +135,7 @@ func TestADamagedCatalogThatGivesABitmapIndexAPageIsRefused(t *testing.T) {
 	}
 }
 
-func bitmapSeed(f *testing.F) []byte {
+func bitmapSeed(f *testing.F) seedImage {
 	path := filepath.Join(f.TempDir(), "seed.db")
 	d, err := CreateWith(path, Options{Frames: 32})
 	if err != nil {
@@ -154,22 +154,18 @@ func bitmapSeed(f *testing.F) []byte {
 	if err := d.Close(); err != nil {
 		f.Fatal(err)
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		f.Fatal(err)
-	}
-	return b
+	return readSeed(f, path)
 }
 
 func FuzzOpenWithBitmapIndexesNeverPanics(f *testing.F) {
 	seed := bitmapSeed(f)
-	pages := len(seed) / page.Size
+	pages := len(seed.data) / page.Size
 	for p := 0; p < pages && p < 12; p++ {
 		f.Add(uint16(p), uint16(20), []byte{0xFF})
 		f.Add(uint16(p), uint16(page.Size-40), []byte{0x80, 0x01, 0x02})
 	}
 	f.Fuzz(func(t *testing.T, which uint16, off uint16, mask []byte) {
-		b := append([]byte(nil), seed...)
+		b := append([]byte(nil), seed.data...)
 		at := int(which)%pages*page.Size + int(off)%page.Size
 		for i, m := range mask {
 			if at+i < len(b) {
@@ -178,6 +174,9 @@ func FuzzOpenWithBitmapIndexesNeverPanics(f *testing.F) {
 		}
 		path := filepath.Join(t.TempDir(), "x.db")
 		if err := os.WriteFile(path, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(LogPath(path), seed.log, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		d, err := OpenWith(path, Options{Frames: 16})
@@ -198,7 +197,7 @@ func FuzzOpenWithBitmapIndexesNeverPanics(f *testing.F) {
 			}
 			_, _ = tb.MatchIDs(nil, table.Or(table.Eq("b1", record.TextValue("n3")), table.Eq("b2", record.IntValue(9))))
 		}
-		_ = d.store.Discard()
+		_ = d.s.Discard()
 	})
 }
 

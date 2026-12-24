@@ -107,7 +107,8 @@ func durKillChild(spec string) {
 	}
 	clean := d.Pool().Stats()
 	say("checkpointed %d", before)
-	if err := durInsert(d, before, before+after); err != nil {
+	flushed := d.Log().FlushedLSN()
+	if err := walWrite(d, before, before+after); err != nil {
 		say("failed %v", err)
 		os.Exit(3)
 	}
@@ -117,7 +118,7 @@ func durKillChild(spec string) {
 		os.Exit(3)
 	}
 	say("sees %d", seen)
-	if now := d.Pool().Stats(); now.Evictions != 0 || now.Writes != clean.Writes {
+	if now := d.Pool().Stats(); now.Evictions != 0 || now.Writes != clean.Writes || d.Log().FlushedLSN() != flushed {
 		say("stole")
 		os.Exit(4)
 	}
@@ -165,10 +166,11 @@ func durRunChild(path string, before, after int64) durKilled {
 func durKillNine() {
 	fmt.Print("5. A REAL kill -9, THROUGH THE DATABASE\n\n")
 	fmt.Print("   20 child processes. each one inserts rows, calls Checkpoint, inserts\n")
-	fmt.Print("   more rows, reads all of them back, says ready and waits. its buffer\n")
-	fmt.Print("   pool is big enough that no page is written between the checkpoint\n")
-	fmt.Print("   and the kill (the child checks: 0 evictions, 0 page writes).\n")
-	fmt.Print("   the parent sends SIGKILL, reopens the file and counts.\n\n")
+	fmt.Print("   more rows WITHOUT calling Commit, reads all of them back, says ready\n")
+	fmt.Print("   and waits. its buffer pool is big enough that nothing is written\n")
+	fmt.Print("   between the checkpoint and the kill (the child checks: 0 evictions,\n")
+	fmt.Print("   0 page writes, 0 log writes). the parent sends SIGKILL, reopens the\n")
+	fmt.Print("   database and counts.\n\n")
 	dir, err := os.MkdirTemp("", "scutedb-kill")
 	check(err)
 	defer os.RemoveAll(dir)
@@ -199,8 +201,10 @@ func durKillNine() {
 	}
 	fmt.Printf("\n   %d of %d killed databases reopened with exactly their checkpointed rows.\n", exact, children)
 	fmt.Print("   every insert after the checkpoint had returned nil, and every read saw\n")
-	fmt.Print("   it. those rows lived only in the buffer pool, which died with the\n")
-	fmt.Print("   process.\n\n")
+	fmt.Print("   it. those rows lived only in the buffer pool and in the log's memory\n")
+	fmt.Print("   buffer, and both died with the process. since 0x14 a Commit is what\n")
+	fmt.Print("   would have saved them: `make demo-wal` kills the same children after\n")
+	fmt.Print("   a Commit.\n\n")
 }
 
 const durDBFile = "accounts.db"
@@ -219,7 +223,7 @@ func durBuild(frames int, before, after int64) *durDisk {
 	check(durSchema(d))
 	check(durInsert(d, 0, before))
 	check(d.Checkpoint())
-	check(durInsert(d, before, before+after))
+	check(walWrite(d, before, before+after))
 	k.d = d
 	return k
 }
@@ -273,7 +277,8 @@ func durPagesDiffering(a, b []byte) int {
 func durPowerCutDB() {
 	fmt.Print("6. THE POWER CUT A KILL CANNOT SHOW, THROUGH THE DATABASE\n\n")
 	const before, after = 1000, 1000
-	fmt.Printf("   the same work on the fake disk: %d rows, Checkpoint, %d more rows.\n\n", before, after)
+	fmt.Printf("   the same work on the fake disk: %d rows, Checkpoint, %d more rows\n", before, after)
+	fmt.Print("   that are never committed.\n\n")
 	fmt.Print("   after                   rows   Check   file pages that differ from the checkpoint\n")
 	for _, how := range []string{"kill -9 (cache kept)", "power cut (cache lost)"} {
 		k := durBuild(4096, before, after)
@@ -289,7 +294,9 @@ func durPowerCutDB() {
 	}
 	fmt.Print("\n   the kill leaves the late pages in the file, where the kernel's cache\n")
 	fmt.Print("   put them; the power cut does not. the database is the same either\n")
-	fmt.Print("   way, because the meta page of the last checkpoint never points at them.\n\n")
+	fmt.Print("   way: those pages are fresh ones the store handed out, the meta page\n")
+	fmt.Print("   of the last checkpoint never points at them, and no log record that\n")
+	fmt.Print("   reached the disk fills them.\n\n")
 
 	const cuts = 20
 	back := 0
@@ -303,9 +310,11 @@ func durPowerCutDB() {
 	fmt.Printf("   %d power cuts that keep a random half of the unsynced writes and tear\n", cuts)
 	fmt.Printf("   some of them: %d of %d reopened with exactly the %d checkpointed rows.\n\n", back, cuts, before)
 
-	fmt.Print("   that holds only while the pool writes nothing between checkpoints.\n")
-	fmt.Print("   an 8-frame pool must write pages early to make room. 20 runs each:\n\n")
-	fmt.Print("   crash                         back at the checkpoint   fails Check   does not open   opens with other rows\n")
+	fmt.Print("   that is exact only while nothing forces the log out. an 8-frame pool\n")
+	fmt.Print("   must write pages early to make room, and since 0x14 a page may not\n")
+	fmt.Print("   be written before its log record is on the disk. so some of the\n")
+	fmt.Print("   uncommitted rows become durable on the way. 20 runs each:\n\n")
+	fmt.Print("   crash                         back at the checkpoint   opens with some of the late rows   fails Check   does not open\n")
 	for _, how := range []string{"kill -9 (keeps early writes)", "power cut that keeps none"} {
 		tally := map[string]int{}
 		for seed := int64(1); seed <= cuts; seed++ {
@@ -318,18 +327,19 @@ func durPowerCutDB() {
 			}
 			rows, verdict := k.reopen()
 			if verdict == "ok" && rows != 300 {
-				verdict = "wrong rows"
+				verdict = "some late rows"
 			}
 			tally[verdict]++
 		}
-		fmt.Printf("   %-29s %-24d %-13d %-15d %d\n", how, tally["ok"], tally["fails Check"], tally["does not open"], tally["wrong rows"])
+		fmt.Printf("   %-29s %-24d %-34d %-13d %d\n", how, tally["ok"], tally["some late rows"], tally["fails Check"], tally["does not open"]+tally["wrong rows"])
 	}
-	fmt.Print("\n   a page written early overwrites a page the last checkpoint still\n")
-	fmt.Print("   uses. the kill keeps that page and loses the pages that went with it.\n")
-	fmt.Print("   here the damage showed every time, because an insert also changes\n")
-	fmt.Print("   an index, and Check compares every row with every index. that is the\n")
-	fmt.Print("   workload, not a promise. nothing can undo it before the write-ahead\n")
-	fmt.Print("   log of 0x14.\n\n")
+	fmt.Print("\n   before the log, a run like these could leave a file that mixed old\n")
+	fmt.Print("   and new pages. now the file always opens, and every row in it is a\n")
+	fmt.Print("   row that was written. what can still happen: one insert is several\n")
+	fmt.Print("   log records (the row, then each index entry), and a crash can fall\n")
+	fmt.Print("   between two of them. Check reports that as a row and an index that\n")
+	fmt.Print("   disagree. it can only happen to work that was never committed, and\n")
+	fmt.Print("   undo (0x15, 0x16) takes such work back.\n\n")
 	durHalfTransfer()
 
 	k := durBuild(4096, before, after)
@@ -348,7 +358,7 @@ func durPowerCutDB() {
 		}
 	}
 	k.fs.Crash(faultfs.CrashPlan{
-		Keep: func(_ string, op int) bool { return op == victim },
+		Keep: func(name string, op int) bool { return name == durDBFile && op == victim },
 		Tear: func(string, int) int { return 3 },
 	})
 	gate.Release()
@@ -357,14 +367,24 @@ func durPowerCutDB() {
 	fmt.Printf("   and the power fails when 3 of the 8 sectors of page %d are on the disk:\n\n", torn)
 	fmt.Printf("   Checkpoint -> %v\n", durShort(cut))
 	k.d.Close()
+	raw, _ := k.fs.Durable(durDBFile)
+	fmt.Printf("   the page on the disk -> %v\n", durShort(page.Page(raw[torn*page.Size:(torn+1)*page.Size]).Verify()))
 	back2, oerr := db.OpenWith(durDBFile, k.opts)
 	fmt.Printf("   Open       -> %v\n", durShort(oerr))
 	if oerr == nil {
 		oerr = back2.Check()
 		fmt.Printf("   Check      -> %v\n", durShort(oerr))
+		rows, _, cerr := durCount(back2)
+		check(cerr)
+		fmt.Printf("   rows       -> %d, full-page images installed by restart: %d\n", rows, back2.Recovery().Images)
 		back2.Close()
 	}
 	fmt.Printf("   errors.Is(err, pagestore.ErrCorrupt) = %v, errors.Is(err, page.ErrChecksum) = %v\n\n", errors.Is(oerr, pagestore.ErrCorrupt), errors.Is(oerr, page.ErrChecksum))
+	fmt.Print("   in 0x13 the checksum could only report this page. now the log holds\n")
+	fmt.Print("   a full image of every page from its first change after a checkpoint,\n")
+	fmt.Print("   and restart writes that image over the torn page without reading it.\n")
+	fmt.Print("   the checkpoint had already made the log durable, so the late rows\n")
+	fmt.Print("   come back too.\n\n")
 
 	k = durBuild(4096, before, after)
 	k.fs.FailSyncs(durDBFile, 1)
@@ -411,7 +431,7 @@ func durVerdict(err error) string {
 
 func durHalfTransfer() {
 	const rows, to, from, amount = 1000, 0, 999, 300
-	fmt.Print("   a whole page of the wrong age is not reported by anything. take\n")
+	fmt.Print("   a whole page of the wrong age is not reported by a checksum. take\n")
 	fmt.Printf("   %d accounts, Checkpoint, then move %d from account %d to account %d.\n", rows, amount, from, to)
 	fmt.Print("   the two rows sit on two pages, and no index holds a balance. the\n")
 	fmt.Print("   next Checkpoint writes those two pages over the old ones, and the\n")
@@ -452,7 +472,7 @@ func durHalfTransfer() {
 			check(fmt.Errorf("the checkpoint of one transfer wrote %d pages, the demo expects 2", len(ops)))
 		}
 		keep := plan.keep
-		k.fs.Crash(faultfs.CrashPlan{Keep: func(_ string, op int) bool { return keep[op] }})
+		k.fs.Crash(faultfs.CrashPlan{Keep: func(name string, op int) bool { return name == durDBFile && keep[op] }})
 		gate.Release()
 		<-done
 		k.d.Close()
@@ -472,10 +492,10 @@ func durHalfTransfer() {
 	}
 	fmt.Printf("\n   before the transfer and after all of it the balances sum to %s.\n", commas(whole))
 	fmt.Printf("   %d of the 4 power cuts left half of the transfer in a file that opens\n", silent)
-	fmt.Print("   and passes Check: money made, or money gone. each page has a good\n")
-	fmt.Print("   checksum and rows and indexes agree, so nothing can tell. calling\n")
-	fmt.Print("   Checkpoint puts the checkpoint before it at risk. only a log that\n")
-	fmt.Print("   records the change before the pages are touched closes this (0x14).\n\n")
+	fmt.Print("   and passes Check. before the log, the two cuts that kept one page\n")
+	fmt.Print("   write did exactly that: money made, or money gone, and nothing could\n")
+	fmt.Print("   tell. now the transfer's two changes are in the log before either\n")
+	fmt.Print("   page is touched, and restart redoes both from there.\n\n")
 }
 
 func durShort(err error) string {
@@ -491,7 +511,8 @@ func durShort(err error) string {
 
 func durCost() {
 	fmt.Print("7. WHAT DURABILITY COSTS\n\n")
-	fmt.Print("   inserts into one table on a real file, with a Checkpoint (two fsyncs)\n")
+	fmt.Print("   inserts into one table on a real file, with a Checkpoint (which\n")
+	fmt.Print("   writes every changed page and fsyncs the data file and the log)\n")
 	fmt.Print("   after every row, every 100 rows, every 10,000 rows:\n\n")
 	dir, err := os.MkdirTemp("", "scutedb-cost")
 	check(err)
@@ -523,9 +544,10 @@ func durCost() {
 		fmt.Printf("   %-18s %-15s %-13d %-12s %-13s %-17s up to %s\n", label, commas(int64(c.rows)), checkpoints,
 			took.Round(time.Millisecond), per.Round(100*time.Nanosecond), commas(int64(float64(c.rows)/took.Seconds())), commas(int64(c.every-1)))
 	}
-	fmt.Print("\n   one fsync costs milliseconds; one insert costs microseconds. syncing\n")
-	fmt.Print("   after every row buys zero lost rows at about a hundred rows a second.\n")
-	fmt.Print("   batching buys speed with a window of rows a crash can take. the\n")
-	fmt.Print("   write-ahead log of 0x14 closes the window without paying per row:\n")
-	fmt.Print("   one small sequential log write, and many commits share one fsync.\n\n")
+	fmt.Print("\n   one fsync costs milliseconds; one insert costs microseconds. a\n")
+	fmt.Print("   checkpoint after every row buys zero lost rows at a few dozen rows a\n")
+	fmt.Print("   second. batching buys speed with a window of rows a crash can take.\n")
+	fmt.Print("   the write-ahead log of 0x14 closes the window without a checkpoint\n")
+	fmt.Print("   per row: a Commit is one small sequential log write, and many\n")
+	fmt.Print("   commits share one fsync (`make demo-wal` measures it).\n\n")
 }

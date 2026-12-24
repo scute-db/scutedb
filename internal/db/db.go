@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -13,10 +14,15 @@ import (
 	"github.com/scute-db/scutedb/internal/fileio"
 	"github.com/scute-db/scutedb/internal/heap"
 	"github.com/scute-db/scutedb/internal/pagestore"
+	"github.com/scute-db/scutedb/internal/recovery"
 	"github.com/scute-db/scutedb/internal/table"
+	"github.com/scute-db/scutedb/internal/wal"
 )
 
-const DefaultFrames = 1024
+const (
+	DefaultFrames = 1024
+	LogSuffix     = ".wal"
+)
 
 var (
 	ErrClosed     = errors.New("scutedb/db: database is closed")
@@ -26,6 +32,8 @@ var (
 	ErrNotDurable = errors.New("scutedb/db: the change is made, but the checkpoint after it failed")
 	ErrMismatch   = fmt.Errorf("scutedb/db: catalog, tables and pages disagree: %w", core.ErrCorrupt)
 	ErrPoisoned   = errors.New("scutedb/db: an fsync failed, so nothing since the last good checkpoint can be trusted; reopen the file")
+	ErrNoLog      = errors.New("scutedb/db: the data file is there but its log file is missing")
+	ErrLeaked     = fmt.Errorf("scutedb/db: pages are allocated that no table, index or catalog owns: %w", ErrMismatch)
 )
 
 type Options struct {
@@ -39,24 +47,42 @@ type parentSyncer interface {
 	SyncParent(path string) error
 }
 
-func (o Options) fs() fileio.FS {
-	if o.FS == nil {
-		return fileio.OS
-	}
-	return o.FS
+type byPath struct {
+	fileio.FS
+	ps   parentSyncer
+	path string
 }
 
-func syncName(fsys fileio.FS, path string) error {
-	if ps, ok := fsys.(parentSyncer); ok {
-		return ps.SyncParent(path)
+func (b byPath) SyncDir(string) error { return b.ps.SyncParent(b.path) }
+
+func (o Options) fs(path string) fileio.FS {
+	fsys := o.FS
+	if fsys == nil {
+		fsys = fileio.OS
 	}
-	return fsys.SyncDir(filepath.Dir(path))
+	if ps, ok := fsys.(parentSyncer); ok {
+		return byPath{FS: fsys, ps: ps, path: path}
+	}
+	return fsys
 }
+
+func (o Options) recovery() recovery.Options {
+	frames := o.Frames
+	if frames == 0 {
+		frames = DefaultFrames
+	}
+	return recovery.Options{Pool: bufpool.Options{Frames: frames, Policy: o.Policy}, Source: o.source}
+}
+
+func LogPath(path string) string { return path + LogSuffix }
 
 type DB struct {
 	mu       sync.RWMutex
+	s        *recovery.Store
 	store    *pagestore.Store
 	pool     *bufpool.Pool
+	log      *wal.Log
+	report   recovery.Report
 	cat      *catalog.Catalog
 	cs       *catStore
 	tables   map[uint32]*table.Table
@@ -66,53 +92,33 @@ type DB struct {
 	poisoned error
 }
 
-func newPool(store *pagestore.Store, opts Options) (*bufpool.Pool, error) {
-	frames := opts.Frames
-	if frames == 0 {
-		frames = DefaultFrames
-	}
-	var src bufpool.Source = store
-	if opts.source != nil {
-		src = opts.source(store)
-	}
-	return bufpool.New(src, bufpool.Options{Frames: frames, Policy: opts.Policy})
+func newDB(s *recovery.Store, cat *catalog.Catalog, cs *catStore) *DB {
+	return &DB{s: s, store: s.Pages, pool: s.Pool, log: s.Log, cat: cat, cs: cs, tables: map[uint32]*table.Table{}}
 }
 
 func Create(path string) (*DB, error) { return CreateWith(path, Options{}) }
 
 func CreateWith(path string, opts Options) (*DB, error) {
-	fsys := opts.fs()
-	f, err := fsys.Create(path)
+	s, err := recovery.CreateWith(opts.fs(path), path, LogPath(path), opts.recovery())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("scutedb/db: create %s: %w", path, err)
 	}
-	store, err := pagestore.CreateFile(f)
+	d, err := create(s)
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("scutedb/db: create %s: %w", path, err), f.Close())
-	}
-	if err := syncName(fsys, path); err != nil {
-		return nil, errors.Join(fmt.Errorf("scutedb/db: create %s: %w", path, err), store.Discard())
-	}
-	d, err := create(store, opts)
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("scutedb/db: create %s: %w", path, err), store.Discard())
+		return nil, errors.Join(fmt.Errorf("scutedb/db: create %s: %w", path, err), s.Discard())
 	}
 	return d, nil
 }
 
-func create(store *pagestore.Store, opts Options) (*DB, error) {
-	pool, err := newPool(store, opts)
+func create(s *recovery.Store) (*DB, error) {
+	h, head, err := heap.Create(s.Pool)
 	if err != nil {
 		return nil, err
 	}
-	h, head, err := heap.Create(pool)
-	if err != nil {
+	if err := s.Pages.SetRoot(head); err != nil {
 		return nil, err
 	}
-	if err := store.SetRoot(head); err != nil {
-		return nil, err
-	}
-	d := &DB{store: store, pool: pool, cat: catalog.New(), cs: &catStore{heap: h}, tables: map[uint32]*table.Table{}}
+	d := newDB(s, catalog.New(), &catStore{heap: h})
 	if err := d.cs.write(d.cat.Encode()); err != nil {
 		return nil, err
 	}
@@ -125,35 +131,33 @@ func create(store *pagestore.Store, opts Options) (*DB, error) {
 func Open(path string) (*DB, error) { return OpenWith(path, Options{}) }
 
 func OpenWith(path string, opts Options) (*DB, error) {
-	fsys := opts.fs()
-	f, err := fsys.OpenExisting(path)
+	fsys := opts.fs(path)
+	s, rep, err := recovery.OpenWith(fsys, path, LogPath(path), opts.recovery())
 	if err != nil {
-		return nil, err
+		if errors.Is(err, fs.ErrNotExist) {
+			if f, perr := fsys.OpenExisting(path); perr == nil {
+				err = errors.Join(fmt.Errorf("%w: %w", ErrNoLog, err), f.Close())
+			}
+		}
+		return nil, fmt.Errorf("scutedb/db: open %s: %w", path, err)
 	}
-	store, err := pagestore.OpenFile(f)
+	if err := fsys.SyncDir(filepath.Dir(path)); err != nil {
+		return nil, errors.Join(fmt.Errorf("scutedb/db: open %s: %w", path, err), s.Discard())
+	}
+	d, err := open(s)
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("scutedb/db: open %s: %w", path, err), f.Close())
+		return nil, errors.Join(fmt.Errorf("scutedb/db: open %s: %w", path, err), s.Discard())
 	}
-	if err := syncName(fsys, path); err != nil {
-		return nil, errors.Join(fmt.Errorf("scutedb/db: open %s: %w", path, err), store.Discard())
-	}
-	d, err := open(store, opts)
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("scutedb/db: open %s: %w", path, err), store.Discard())
-	}
+	d.report = rep
 	return d, nil
 }
 
-func open(store *pagestore.Store, opts Options) (*DB, error) {
-	head := store.Root()
+func open(s *recovery.Store) (*DB, error) {
+	head := s.Pages.Root()
 	if head == pagestore.NoPage {
 		return nil, ErrNoCatalog
 	}
-	pool, err := newPool(store, opts)
-	if err != nil {
-		return nil, err
-	}
-	h, err := heap.Open(pool, head)
+	h, err := heap.Open(s.Pool, head)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrBadCatalog, err)
 	}
@@ -168,9 +172,9 @@ func open(store *pagestore.Store, opts Options) (*DB, error) {
 	if err := distinctRoots(head, cat.Tables()); err != nil {
 		return nil, err
 	}
-	d := &DB{store: store, pool: pool, cat: cat, cs: cs, tables: map[uint32]*table.Table{}}
+	d := newDB(s, cat, cs)
 	for _, def := range cat.Tables() {
-		t, err := table.Open(pool, def)
+		t, err := table.Open(s.Pool, def)
 		if err != nil {
 			return nil, err
 		}
@@ -215,6 +219,10 @@ func (d *DB) usable() error {
 }
 
 func (d *DB) Pool() *bufpool.Pool { return d.pool }
+
+func (d *DB) Log() *wal.Log { return d.log }
+
+func (d *DB) Recovery() recovery.Report { return d.report }
 
 func (d *DB) CatalogHead() core.PageID { return d.cs.heap.Head() }
 
@@ -278,17 +286,20 @@ func (d *DB) checkpoint() error {
 	for _, t := range d.sorted() {
 		defer t.Quiesce()()
 	}
-	if err := d.pool.FlushAll(); err != nil {
-		return err
+	_, err := d.s.Checkpoint()
+	if err == nil {
+		err = d.store.Checkpoint()
 	}
-	return d.poison(d.store.Checkpoint())
+	return d.poison(err)
 }
 
 func (d *DB) poison(err error) error {
-	if err == nil || !errors.Is(err, pagestore.ErrPoisoned) {
+	if err == nil || !(errors.Is(err, pagestore.ErrPoisoned) || errors.Is(err, wal.ErrPoisoned)) {
 		return err
 	}
-	d.poisoned = fmt.Errorf("%w: %w", ErrPoisoned, err)
+	if d.poisoned == nil {
+		d.poisoned = fmt.Errorf("%w: %w", ErrPoisoned, err)
+	}
 	return d.poisoned
 }
 
@@ -299,6 +310,24 @@ func (d *DB) Checkpoint() error {
 		return err
 	}
 	return d.checkpoint()
+}
+
+func (d *DB) commit(tx *Tx) error {
+	d.mu.RLock()
+	err := d.usable()
+	if err == nil {
+		err = d.log.FlushAll()
+	}
+	if err == nil && tx.done.Swap(true) {
+		err = ErrTxDone
+	}
+	d.mu.RUnlock()
+	if err == nil || !errors.Is(err, wal.ErrPoisoned) {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.poison(err)
 }
 
 func (d *DB) Close() error {
@@ -313,13 +342,10 @@ func (d *DB) Close() error {
 		errs = append(errs, t.Close())
 	}
 	if d.poisoned != nil {
-		return errors.Join(append(errs, d.poisoned, d.store.Discard())...)
+		return errors.Join(append(errs, d.poisoned, d.s.Discard())...)
 	}
 	if d.broken != nil {
-		return errors.Join(append(errs, d.broken, d.store.Discard())...)
+		return errors.Join(append(errs, d.broken, d.s.Discard())...)
 	}
-	if err := d.checkpoint(); err != nil {
-		return errors.Join(append(errs, err, d.store.Discard())...)
-	}
-	return errors.Join(append(errs, d.store.Close())...)
+	return errors.Join(append(errs, d.poison(d.s.Close()))...)
 }

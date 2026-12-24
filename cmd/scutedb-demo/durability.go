@@ -28,14 +28,13 @@ func expDurability() {
 	durPowerCutDB()
 	durCost()
 	fmt.Print("8. WHAT IS PROMISED NOW\n\n")
-	fmt.Print("   until the write-ahead log arrives in 0x14, a database file is\n")
-	fmt.Print("   consistent only after a clean Checkpoint or Close. rows written\n")
-	fmt.Print("   after the last checkpoint are lost by any crash, and a crash while\n")
-	fmt.Print("   pages are being written in place can damage the file. a torn page is\n")
-	fmt.Print("   caught by its checksum, but nothing can repair it yet: that is the\n")
-	fmt.Print("   job of the log's full-page images. a whole page of the wrong age is\n")
-	fmt.Print("   caught only when rows and indexes stop agreeing; when they still\n")
-	fmt.Print("   agree, the file opens with a mix of old and new rows and says nothing.\n")
+	fmt.Print("   this step on its own promised little: a file was consistent only\n")
+	fmt.Print("   after a clean Checkpoint or Close, and a torn page could be caught\n")
+	fmt.Print("   but not repaired. the parts above that go through the database now\n")
+	fmt.Print("   run with the write-ahead log of 0x14 under them, so they show what\n")
+	fmt.Print("   is still true and what the log fixed: a write that returned nil is\n")
+	fmt.Print("   still not durable, but a Commit is; a page written early or torn no\n")
+	fmt.Print("   longer damages the file; half of a transfer no longer survives.\n")
 }
 
 const durFile = "data.db"

@@ -32,7 +32,7 @@ func (d *DB) reap() error {
 	var left []core.PageID
 	var errs []error
 	for _, id := range d.orphans {
-		if err := d.pool.Free(id); err != nil {
+		if err := table.FreePage(d.pool, id); err != nil {
 			left, errs = append(left, id), append(errs, err)
 		}
 	}

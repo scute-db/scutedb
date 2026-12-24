@@ -77,9 +77,12 @@ fuzz:
 	go test ./internal/page/ -run=XXX -fuzz='^FuzzVerifyNeverPanicsAndCatchesEverySingleBitFlip$$' -fuzztime=30s
 	go test ./internal/pagestore/ -run=XXX -fuzz='^FuzzOpenNeverPanicsOnArbitraryBytes$$' -fuzztime=30s
 	go test ./internal/pagestore/ -run=XXX -fuzz='^FuzzDiskImageAgreesWithTheStore$$' -fuzztime=30s
-	go test ./internal/db/ -run=XXX -fuzz='^FuzzAnyCrashReopensTheDatabaseAtItsLastCheckpoint$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzAnyCrashReopensTheDatabaseWithExactlyItsCommittedWork$$' -fuzztime=30s
 	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenNeverPanicsOnADamagedFileWithAValidChecksum$$' -fuzztime=30s
 	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenWithBitmapIndexesNeverPanicsWithAValidChecksum$$' -fuzztime=30s
+	go test ./internal/bufpool/ -run=XXX -fuzz='^FuzzDecodeLogRecordNeverPanicsAndRoundTrips$$' -fuzztime=30s -fuzzminimizetime=5s
+	go test ./internal/recovery/ -run=XXX -fuzz='^FuzzCheckpointRecordsNeverPanicAndRoundTrip$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenNeverPanicsOnADamagedLog$$' -fuzztime=30s
 
 demo-nulls:
 	go run ./cmd/scutedb-demo nulls
@@ -128,3 +131,6 @@ demo-query:
 
 demo-durability:
 	go run ./cmd/scutedb-demo durability
+
+demo-wal:
+	go run ./cmd/scutedb-demo wal

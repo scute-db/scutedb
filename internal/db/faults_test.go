@@ -3,12 +3,12 @@ package db
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/scute-db/scutedb/internal/bufpool"
 	"github.com/scute-db/scutedb/internal/catalog"
+	"github.com/scute-db/scutedb/internal/faultfs"
 	"github.com/scute-db/scutedb/internal/record"
 	"github.com/scute-db/scutedb/internal/table"
 )
@@ -31,10 +31,17 @@ func ddlOps() []ddlOp {
 	}
 }
 
-func seedFile(t testing.TB, dir string) string {
+func fakeEnv(t testing.TB, fsys *faultfs.FS, frames int, name string) *env {
 	t.Helper()
-	e := newEnv(t, 64)
-	e.path = filepath.Join(dir, "seed.db")
+	e := newEnv(t, frames)
+	e.path = name
+	e.opts.FS = fsys
+	return e
+}
+
+func seedFile(t testing.TB, fsys *faultfs.FS) string {
+	t.Helper()
+	e := fakeEnv(t, fsys, 64, "seed.db")
 	d := e.create(t)
 	users := mustCreate(t, d, "users")
 	if err := d.CreateIndex("users", unique("by_email", "email")); err != nil {
@@ -49,24 +56,39 @@ func seedFile(t testing.TB, dir string) string {
 	return e.path
 }
 
-func copyFile(t testing.TB, from, to string) {
+func copyFile(t testing.TB, fsys *faultfs.FS, from, to string) {
 	t.Helper()
-	b, err := os.ReadFile(from)
-	if err != nil {
-		t.Fatal(err)
+	for _, pair := range [][2]string{{from, to}, {LogPath(from), LogPath(to)}} {
+		b, ok := fsys.Durable(pair[0])
+		if !ok {
+			t.Fatalf("%s is not on the disk", pair[0])
+		}
+		fsys.Remove(pair[1])
+		f, err := fsys.Create(pair[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(b, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(to, b, 0o644); err != nil {
+	if err := fsys.SyncDir("."); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestEveryDDLCutShortAtEachDiskCallLeavesTheDatabaseBeforeOrAfter(t *testing.T) {
-	dir := t.TempDir()
-	seed := seedFile(t, dir)
+	fsys := faultfs.New()
+	seed := seedFile(t, fsys)
 	for _, op := range ddlOps() {
-		e := newEnv(t, 10)
-		e.path = filepath.Join(dir, "ref.db")
-		copyFile(t, seed, e.path)
+		e := fakeEnv(t, fsys, 10, "ref.db")
+		copyFile(t, fsys, seed, e.path)
 		d := e.open(t)
 		before := state(t, d)
 		refErr := op.run(d)
@@ -74,7 +96,7 @@ func TestEveryDDLCutShortAtEachDiskCallLeavesTheDatabaseBeforeOrAfter(t *testing
 		if err := d.Close(); err != nil {
 			t.Fatal(err)
 		}
-		copyFile(t, seed, e.path)
+		copyFile(t, fsys, seed, e.path)
 		d = e.open(t)
 		e.src.arm(1<<30, false)
 		op.run(d)
@@ -91,9 +113,8 @@ func TestEveryDDLCutShortAtEachDiskCallLeavesTheDatabaseBeforeOrAfter(t *testing
 				continue
 			}
 			points++
-			e := newEnv(t, 10)
-			e.path = filepath.Join(dir, fmt.Sprintf("k%d.db", k))
-			copyFile(t, seed, e.path)
+			e := fakeEnv(t, fsys, 10, fmt.Sprintf("k%d.db", k))
+			copyFile(t, fsys, seed, e.path)
 			d := e.open(t)
 			e.src.arm(k, false)
 			err := op.run(d)
@@ -139,7 +160,7 @@ func TestEveryDDLCutShortAtEachDiskCallLeavesTheDatabaseBeforeOrAfter(t *testing
 			if err := d.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Remove(e.path); err != nil {
+			if err := errors.Join(fsys.Remove(e.path), fsys.Remove(LogPath(e.path))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -151,14 +172,13 @@ func TestEveryDDLCutShortAtEachDiskCallLeavesTheDatabaseBeforeOrAfter(t *testing
 }
 
 func TestAPersistentFaultDuringDDLFailsLoudlyAndNeverPanics(t *testing.T) {
-	dir := t.TempDir()
-	seed := seedFile(t, dir)
+	fsys := faultfs.New()
+	seed := seedFile(t, fsys)
 	broken := 0
 	for _, op := range ddlOps() {
 		for k := 1; k < 80; k += 4 {
-			e := newEnv(t, 8)
-			e.path = filepath.Join(dir, "p.db")
-			copyFile(t, seed, e.path)
+			e := fakeEnv(t, fsys, 8, "p.db")
+			copyFile(t, fsys, seed, e.path)
 			d := e.open(t)
 			e.src.arm(k, true)
 			err := op.run(d)
@@ -180,7 +200,7 @@ func TestAPersistentFaultDuringDDLFailsLoudlyAndNeverPanics(t *testing.T) {
 			} else if cerr := d.Close(); err == nil && cerr != nil {
 				t.Fatal(cerr)
 			}
-			if err := os.Remove(e.path); err != nil {
+			if err := errors.Join(fsys.Remove(e.path), fsys.Remove(LogPath(e.path))); err != nil {
 				t.Fatal(err)
 			}
 		}

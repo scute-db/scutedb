@@ -9,6 +9,7 @@ import (
 
 	"github.com/scute-db/scutedb/internal/core"
 	"github.com/scute-db/scutedb/internal/page"
+	"github.com/scute-db/scutedb/internal/wal"
 )
 
 var (
@@ -46,11 +47,13 @@ type MTR struct {
 	holds   []*hold
 	byID    map[core.PageID]*hold
 	allocs  []core.PageID
+	kinds   []page.Kind
 	frees   []core.PageID
 	undo    Undo
 	hasUndo bool
 	locks   []sync.Locker
 	done    bool
+	lsn     wal.LSN
 }
 
 func (p *Pool) Begin() *MTR { return &MTR{pool: p, byID: map[core.PageID]*hold{}} }
@@ -150,6 +153,7 @@ func (m *MTR) NewPage(kind page.Kind) (*Frame, error) {
 		return nil, err
 	}
 	m.allocs = append(m.allocs, f.ID())
+	m.kinds = append(m.kinds, kind)
 	m.keep(f)
 	return f, nil
 }
@@ -164,6 +168,7 @@ func (m *MTR) Alloc(kind page.Kind) (core.PageID, error) {
 	}
 	id := f.ID()
 	m.allocs = append(m.allocs, id)
+	m.kinds = append(m.kinds, kind)
 	return id, m.pool.Unpin(f, false)
 }
 
@@ -296,6 +301,9 @@ func (m *MTR) Commit() error {
 		return err
 	}
 	m.done = true
+	if log := m.pool.Log(); log != nil {
+		return m.commitLogged(log)
+	}
 	for _, h := range m.holds {
 		if h.changed() {
 			m.pool.markDirty(h.f)
@@ -314,6 +322,10 @@ func (m *MTR) Abort() error {
 		return err
 	}
 	m.done = true
+	return m.rollback()
+}
+
+func (m *MTR) rollback() error {
 	errs := []error{m.release(true)}
 	for i := len(m.allocs) - 1; i >= 0; i-- {
 		errs = append(errs, m.pool.Free(m.allocs[i]))

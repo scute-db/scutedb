@@ -8,7 +8,24 @@ import (
 	"github.com/scute-db/scutedb/internal/page"
 )
 
-func damagedSeed(f *testing.F) []byte {
+type seedImage struct {
+	data, log []byte
+}
+
+func readSeed(t testing.TB, path string) seedImage {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(LogPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return seedImage{data: data, log: log}
+}
+
+func damagedSeed(f *testing.F) seedImage {
 	path := filepath.Join(f.TempDir(), "seed.db")
 	d, err := CreateWith(path, Options{Frames: 32})
 	if err != nil {
@@ -25,23 +42,19 @@ func damagedSeed(f *testing.F) []byte {
 	if err := d.Close(); err != nil {
 		f.Fatal(err)
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		f.Fatal(err)
-	}
-	return b
+	return readSeed(f, path)
 }
 
 func FuzzOpenNeverPanicsOnADamagedFile(f *testing.F) {
 	seed := damagedSeed(f)
-	pages := len(seed) / page.Size
+	pages := len(seed.data) / page.Size
 	for p := 0; p < pages && p < 12; p++ {
 		f.Add(uint16(p), uint16(20), []byte{0xFF})
 		f.Add(uint16(p), uint16(4), []byte{0x01})
 		f.Add(uint16(p), uint16(page.Size-40), []byte{0x80, 0x01, 0x02})
 	}
 	f.Fuzz(func(t *testing.T, which uint16, off uint16, mask []byte) {
-		b := append([]byte(nil), seed...)
+		b := append([]byte(nil), seed.data...)
 		at := int(which)%pages*page.Size + int(off)%page.Size
 		for i, m := range mask {
 			if at+i < len(b) {
@@ -50,6 +63,9 @@ func FuzzOpenNeverPanicsOnADamagedFile(f *testing.F) {
 		}
 		path := filepath.Join(t.TempDir(), "x.db")
 		if err := os.WriteFile(path, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(LogPath(path), seed.log, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		d, err := OpenWith(path, Options{Frames: 16})
@@ -74,6 +90,6 @@ func FuzzOpenNeverPanicsOnADamagedFile(f *testing.F) {
 			}
 			_, _ = tb.Get(nil, pk(7))
 		}
-		_ = d.store.Discard()
+		_ = d.s.Discard()
 	})
 }

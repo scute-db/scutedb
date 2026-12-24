@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -108,6 +109,30 @@ func (d *DB) Check() error {
 	return checkOwners(owned, allocated(d.store))
 }
 
+func (d *DB) Validate() error {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if err := d.usable(); err != nil {
+		return err
+	}
+	if err := d.cs.heap.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrBadCatalog, err)
+	}
+	for _, t := range d.sorted() {
+		if err := t.Validate(); err != nil {
+			return err
+		}
+	}
+	if err := d.store.Verify(); err != nil {
+		return err
+	}
+	err := d.store.VerifyPages()
+	if errors.Is(err, pagestore.ErrCorrupt) {
+		return fmt.Errorf("%w: %w", core.ErrCorrupt, err)
+	}
+	return err
+}
+
 func checkOwners(owned, alloc []core.PageID) error {
 	sort.Slice(owned, func(i, j int) bool { return owned[i] < owned[j] })
 	for i := 1; i < len(owned); i++ {
@@ -115,13 +140,20 @@ func checkOwners(owned, alloc []core.PageID) error {
 			return fmt.Errorf("%w: page %d belongs to two structures", ErrMismatch, owned[i])
 		}
 	}
-	if len(owned) != len(alloc) {
-		return fmt.Errorf("%w: %d pages are allocated, structures own %d", ErrMismatch, len(alloc), len(owned))
-	}
-	for i := range owned {
-		if owned[i] != alloc[i] {
-			return fmt.Errorf("%w: page %d is allocated but owned by nothing, or owned but not allocated (saw %d)", ErrMismatch, alloc[i], owned[i])
+	var leaked []core.PageID
+	i := 0
+	for _, id := range alloc {
+		if i < len(owned) && owned[i] == id {
+			i++
+			continue
 		}
+		leaked = append(leaked, id)
+	}
+	if i < len(owned) {
+		return fmt.Errorf("%w: page %d is owned by a structure but not allocated (%d pages are allocated, structures own %d)", ErrMismatch, owned[i], len(alloc), len(owned))
+	}
+	if len(leaked) > 0 {
+		return fmt.Errorf("%w: %d pages, the first is page %d (%d pages are allocated, structures own %d)", ErrLeaked, len(leaked), leaked[0], len(alloc), len(owned))
 	}
 	return nil
 }

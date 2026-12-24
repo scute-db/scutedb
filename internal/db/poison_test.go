@@ -14,6 +14,7 @@ import (
 	"github.com/scute-db/scutedb/internal/fileio"
 	"github.com/scute-db/scutedb/internal/page"
 	"github.com/scute-db/scutedb/internal/pagestore"
+	"github.com/scute-db/scutedb/internal/table"
 )
 
 var (
@@ -200,8 +201,8 @@ func TestACheckpointThatFailsOnAFreeListPageWriteDoesNotPoisonAndTheNextOneSucce
 	if err := d.Checkpoint(); err != nil {
 		t.Fatalf("the checkpoint after the failed one: %v", err)
 	}
-	if got := k.fs.SyncCount(diskName) - syncs; got != 3 {
-		t.Fatalf("the retried checkpoint made %d fsyncs, want 3", got)
+	if got := k.fs.SyncCount(diskName) - syncs; got != 6 {
+		t.Fatalf("the retried checkpoint made %d fsyncs of the data file, want 6: three to write the pages and the free list, three more to put its own restart point on the disk", got)
 	}
 	if len(x.failed()) != 1 {
 		t.Fatalf("the injected failure fired again: %v", x.failed())
@@ -321,8 +322,11 @@ func TestCloseOfAPoisonedDatabaseStillReportsThePagesItCouldNotFree(t *testing.T
 	back := k.open(t)
 	mustCheck(t, back)
 	wantRows(t, back, killRows(50))
-	if _, err := mustTable(t, back, "users").IndexPages("by_code"); err != nil {
-		t.Fatalf("the index drop never reached the disk, yet the reopened database has no by_code: %v", err)
+	if rep := back.Recovery(); rep.Freed == 0 {
+		t.Fatalf("the drop's FREE records were durable in the log, yet restart freed no page: %+v", rep)
+	}
+	if _, err := mustTable(t, back, "users").IndexPages("by_code"); !errors.Is(err, table.ErrNoIndex) {
+		t.Fatalf("the index drop was logged and the failed checkpoint had already flushed the log, yet after restart IndexPages(by_code) returned %v, want ErrNoIndex", err)
 	}
 	if err := back.Close(); err != nil {
 		t.Fatal(err)
@@ -402,7 +406,7 @@ func TestAPoisonedDatabaseRefusesLookupAndEveryDDLWithThePoisonAndChangesNothing
 	k.fs.Crash(faultfs.KeepNone())
 	back := k.open(t)
 	mustCheck(t, back)
-	wantRows(t, back, killRows(50))
+	wantRows(t, back, killRows(60))
 	if got := strings.Join(back.Tables(), ","); got != "users,orders" {
 		t.Fatalf("after the power cut the database has the tables %q", got)
 	}
