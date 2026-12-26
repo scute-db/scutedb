@@ -27,7 +27,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("usage: scutedb-demo scan|update|race|crash|pages|header|encode|nulls|align|btree|range|delete|nodepage|pagestore|bufpool|latch|crabbing|record|heap|index|bitmap|query|durability")
+		fmt.Println("usage: scutedb-demo scan|update|race|crash|pages|header|encode|nulls|align|btree|range|delete|nodepage|pagestore|bufpool|latch|crabbing|record|heap|index|bitmap|query|durability|wal")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -77,6 +77,8 @@ func main() {
 		expQuery()
 	case "durability":
 		expDurability()
+	case "wal":
+		expWAL()
 	case "store-child":
 		storeChild(os.Args[2])
 	case "crash-child":

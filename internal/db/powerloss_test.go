@@ -8,12 +8,13 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/scute-db/scutedb/internal/exec"
 	"github.com/scute-db/scutedb/internal/faultfs"
 	"github.com/scute-db/scutedb/internal/page"
 	"github.com/scute-db/scutedb/internal/pagestore"
 )
 
-func TestRowsThatWereNeverCheckpointedAreGoneAfterAPowerCut(t *testing.T) {
+func TestRowsCommittedButNeverCheckpointedSurviveAPowerCutThatKeepsNoUnsyncedWrite(t *testing.T) {
 	for _, frames := range []int{8, 2048} {
 		k := newDisk(frames)
 		d := k.seeded(t, 300)
@@ -28,11 +29,21 @@ func TestRowsThatWereNeverCheckpointedAreGoneAfterAPowerCut(t *testing.T) {
 		if seen != 650 {
 			t.Fatalf("%d frames: before the power cut a scan read %d rows, want 650: every write returned nil", frames, seen)
 		}
+		committed := state(t, d)
+		if committed == atCheckpoint {
+			t.Fatalf("%d frames: the late work changed nothing", frames)
+		}
+		if got, tail := d.Log().FlushedLSN(), d.Log().Tail(); got != tail {
+			t.Fatalf("%d frames: after Commit the log is durable to %d, its tail is %d", frames, got, tail)
+		}
 		if len(k.pending(t)) == 0 {
 			t.Fatalf("%d frames: 500 inserts left no unsynced write in the cache", frames)
 		}
 		if bytes.Equal(k.cache(t), k.onDisk(t)) {
-			t.Fatalf("%d frames: the cache and the disk hold the same bytes, so nothing is waiting to be lost", frames)
+			t.Fatalf("%d frames: the cache and the disk hold the same data file, so nothing of it is waiting to be lost", frames)
+		}
+		if n := len(k.pendingLog(t)); n != 0 {
+			t.Fatalf("%d frames: %d log writes are still unsynced after Commit returned", frames, n)
 		}
 		k.fs.Crash(faultfs.KeepNone())
 		if err := d.Checkpoint(); !errors.Is(err, faultfs.ErrCrashed) {
@@ -43,13 +54,57 @@ func TestRowsThatWereNeverCheckpointedAreGoneAfterAPowerCut(t *testing.T) {
 		}
 		back := k.open(t)
 		mustCheck(t, back)
-		if got := state(t, back); got != atCheckpoint {
-			t.Fatalf("%d frames: after the power cut the database is not at its last checkpoint:\n%s\nwant\n%s", frames, got, atCheckpoint)
+		if got := state(t, back); got != committed {
+			t.Fatalf("%d frames: after the power cut the database does not hold every committed change:\n%s\nwant\n%s", frames, got, committed)
 		}
-		wantRows(t, back, killRows(300))
+		wantRows(t, back, killLateRows(killPlan{before: 300, after: 500}))
+		if rep := back.Recovery(); rep.MTRs == 0 || rep.Images == 0 {
+			t.Fatalf("%d frames: the committed rows came back, yet restart says it replayed nothing: %+v", frames, rep)
+		}
 		if err := back.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestRowsThatWereNeverCommittedAreGoneAfterAPowerCutWhenNothingForcedTheLogOut(t *testing.T) {
+	k := newDisk(2048)
+	d := k.seeded(t, 300)
+	atCheckpoint := state(t, d)
+	flushed := d.Log().FlushedLSN()
+	tx := d.Begin()
+	for i := int64(300); i < 800; i++ {
+		if _, err := tx.Insert("users", killRow(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(selectAll(t, d.Begin(), exec.Query{})); got != 800 {
+		t.Fatalf("before the power cut a scan read %d rows, want 800: every write returned nil", got)
+	}
+	if st := d.Pool().Stats(); st.Evictions != 0 {
+		t.Fatalf("a 2048-frame pool evicted %d pages, so the log may have been forced out", st.Evictions)
+	}
+	if got := d.Log().FlushedLSN(); got != flushed {
+		t.Fatalf("nothing committed, yet the durable end of the log moved from %d to %d", flushed, got)
+	}
+	if d.Log().Tail() == flushed {
+		t.Fatal("500 inserts appended nothing to the log")
+	}
+	k.fs.Crash(faultfs.KeepNone())
+	if err := tx.Commit(); err == nil {
+		t.Fatal("a commit after the power cut reported success")
+	}
+	if err := d.Close(); err == nil {
+		t.Fatal("closing a database whose disk lost power reported success")
+	}
+	back := k.open(t)
+	mustCheck(t, back)
+	if got := state(t, back); got != atCheckpoint {
+		t.Fatalf("rows that were never committed came back after the power cut:\n%s\nwant\n%s", got, atCheckpoint)
+	}
+	wantRows(t, back, killRows(300))
+	if err := back.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -74,34 +129,34 @@ func crashPlans() map[string]faultfs.CrashPlan {
 	return plans
 }
 
-func TestCheckpointedRowsSurviveEveryCrashPlan(t *testing.T) {
+func TestCheckpointedAndCommittedRowsSurviveEveryCrashPlan(t *testing.T) {
 	plans := crashPlans()
 	for _, late := range []bool{false, true} {
 		for name, plan := range plans {
 			k := newDisk(2048)
-			d := k.seeded(t, 200)
-			atCheckpoint := state(t, d)
-			clean := d.Pool().Stats().Writes
+			d := k.seeded(t, 60)
+			want, rows := state(t, d), killRows(60)
 			if late {
-				if _, err := killLateWork(d, killPlan{before: 200, after: 300}); err != nil {
+				if _, err := killLateWork(d, killPlan{before: 60, after: 50}); err != nil {
 					t.Fatal(err)
-				}
-				if stole(d, clean) {
-					t.Fatalf("%s: a 2048-frame pool wrote pages between checkpoints", name)
 				}
 				if len(k.pending(t)) == 0 {
 					t.Fatalf("%s: the late work left nothing unsynced for the plan to choose from", name)
 				}
+				want, rows = state(t, d), killLateRows(killPlan{before: 60, after: 50})
 			}
 			k.fs.Crash(plan)
 			back := k.open(t)
 			if err := back.Check(); err != nil {
 				t.Fatalf("%s (late work %v): check after the power cut: %v", name, late, err)
 			}
-			if got := state(t, back); got != atCheckpoint {
-				t.Fatalf("%s (late work %v): the database is not at its last checkpoint", name, late)
+			if got := state(t, back); got != want {
+				t.Fatalf("%s (late work %v): the database does not hold exactly what was checkpointed and committed", name, late)
 			}
-			wantRows(t, back, killRows(200))
+			wantRows(t, back, rows)
+			if err := back.store.Verify(); err != nil {
+				t.Fatalf("%s (late work %v): a page on the disk is still damaged after restart: %v", name, late, err)
+			}
 			if err := back.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -109,16 +164,16 @@ func TestCheckpointedRowsSurviveEveryCrashPlan(t *testing.T) {
 	}
 }
 
-func TestAKillLosesNothingTheCacheHoldsButStillFallsBackToTheCheckpoint(t *testing.T) {
+func TestAKillLosesNothingTheCacheHoldsAndRedoBringsBackEveryCommittedRow(t *testing.T) {
 	k := newDisk(2048)
 	d := k.seeded(t, 150)
 	atCheckpoint := state(t, d)
-	clean := d.Pool().Stats().Writes
 	if _, err := killLateWork(d, killPlan{before: 150, after: 400}); err != nil {
 		t.Fatal(err)
 	}
-	if stole(d, clean) {
-		t.Fatal("the pool wrote pages between checkpoints")
+	committed := state(t, d)
+	if committed == atCheckpoint {
+		t.Fatal("the late work changed nothing")
 	}
 	before := k.cache(t)
 	k.fs.Restart()
@@ -133,9 +188,10 @@ func TestAKillLosesNothingTheCacheHoldsButStillFallsBackToTheCheckpoint(t *testi
 	}
 	back := k.open(t)
 	mustCheck(t, back)
-	if got := state(t, back); got != atCheckpoint {
-		t.Fatal("after a kill the database is not at its last checkpoint")
+	if got := state(t, back); got != committed {
+		t.Fatalf("after a kill the database does not hold every committed change:\n%s\nwant\n%s", got, committed)
 	}
+	wantRows(t, back, killLateRows(killPlan{before: 150, after: 400}))
 	if err := back.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -144,10 +200,10 @@ func TestAKillLosesNothingTheCacheHoldsButStillFallsBackToTheCheckpoint(t *testi
 func TestANewDatabaseAndItsNameSurviveAPowerCutRightAfterCreate(t *testing.T) {
 	k := newDisk(64)
 	d := k.create(t)
-	if len(k.fs.dirs) != 1 || k.fs.dirs[0] != "." {
-		t.Fatalf("Create synced the directories %v, want exactly the one holding %s", k.fs.dirs, diskName)
+	if fmt.Sprint(k.fs.dirs) != "[. .]" {
+		t.Fatalf("Create synced the directories %v, want the one holding %s once for the data file and once for the log", k.fs.dirs, diskName)
 	}
-	if len(k.fs.created) != 1 || k.fs.created[0] != diskName || len(k.fs.opened) != 0 {
+	if fmt.Sprint(k.fs.created) != fmt.Sprint([]string{diskName, LogPath(diskName)}) || len(k.fs.opened) != 0 {
 		t.Fatalf("Create made %v and opened %v through the file system", k.fs.created, k.fs.opened)
 	}
 	k.fs.Crash(faultfs.KeepNone())
@@ -155,11 +211,11 @@ func TestANewDatabaseAndItsNameSurviveAPowerCutRightAfterCreate(t *testing.T) {
 		t.Fatal("close after the power cut reported success")
 	}
 	back := k.open(t)
-	if len(k.fs.dirs) != 2 || k.fs.dirs[1] != "." {
-		t.Fatalf("Open synced the directories %v", k.fs.dirs[1:])
+	if len(k.fs.dirs) != 3 || k.fs.dirs[2] != "." {
+		t.Fatalf("Open synced the directories %v", k.fs.dirs[2:])
 	}
-	if len(k.fs.opened) != 1 || k.fs.opened[0] != diskName || len(k.fs.created) != 1 {
-		t.Fatalf("Open made %v and opened %v through the file system", k.fs.created[1:], k.fs.opened)
+	if fmt.Sprint(k.fs.opened) != fmt.Sprint([]string{diskName, LogPath(diskName)}) || len(k.fs.created) != 2 {
+		t.Fatalf("Open made %v and opened %v through the file system", k.fs.created[2:], k.fs.opened)
 	}
 	mustCheck(t, back)
 	if got := back.Tables(); len(got) != 0 {
@@ -176,22 +232,27 @@ func TestANewDatabaseAndItsNameSurviveAPowerCutRightAfterCreate(t *testing.T) {
 	}
 }
 
-func TestATableCreatedAndCheckpointedByDDLSurvivesAPowerCutWithoutAnExplicitCheckpoint(t *testing.T) {
+func TestATableCreatedByDDLAndTheRowsCommittedAfterItSurviveAPowerCutWithoutAnExplicitCheckpoint(t *testing.T) {
 	k := newDisk(64)
 	d := k.create(t)
 	if err := killSchema(d); err != nil {
 		t.Fatal(err)
 	}
-	want := state(t, d)
+	empty := state(t, d)
 	if err := killInsert(d, 0, 90); err != nil {
 		t.Fatal(err)
+	}
+	want := state(t, d)
+	if want == empty {
+		t.Fatal("90 inserts changed nothing")
 	}
 	k.fs.Crash(faultfs.RandomPlan(7))
 	back := k.open(t)
 	mustCheck(t, back)
 	if got := state(t, back); got != want {
-		t.Fatalf("after the power cut:\n%s\nwant the empty table and its indexes:\n%s", got, want)
+		t.Fatalf("after the power cut:\n%s\nwant the table, its indexes and the 90 committed rows:\n%s", got, want)
 	}
+	wantRows(t, back, killRows(90))
 	if err := back.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +352,7 @@ func TestAFileSystemThatCanSyncAParentIsAskedByPathSoSymlinksStaySafe(t *testing
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(pfs.parents) != fmt.Sprint([]string{"sub/" + diskName, "sub/" + diskName}) || len(inner.dirs) != 0 {
+	if fmt.Sprint(pfs.parents) != fmt.Sprint([]string{"sub/" + diskName, "sub/" + diskName, "sub/" + diskName}) || len(inner.dirs) != 0 {
 		t.Fatalf("SyncParent was called with %v and SyncDir with %v", pfs.parents, inner.dirs)
 	}
 	plain := &countedFS{FS: faultfs.New()}
@@ -302,8 +363,8 @@ func TestAFileSystemThatCanSyncAParentIsAskedByPathSoSymlinksStaySafe(t *testing
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if len(plain.dirs) != 1 || plain.dirs[0] != "sub" {
-		t.Fatalf("a plain file system was asked to sync %v, want the directory sub", plain.dirs)
+	if fmt.Sprint(plain.dirs) != "[sub sub]" {
+		t.Fatalf("a plain file system was asked to sync %v, want the directory sub for the data file and for the log", plain.dirs)
 	}
 }
 
@@ -364,12 +425,13 @@ func tornPage(t *testing.T, k *disk, before []byte, c tornCase) (id int, real bo
 	return lo / page.Size, !bytes.Equal(torn, before[lo:hi]) && !bytes.Equal(torn, now[lo:hi]), bytes.Equal(torn, now[lo:hi])
 }
 
-func TestATornPageInsideADatabaseFileIsReportedWhenReadAndNeverReturnsWrongRows(t *testing.T) {
-	const rows = 240
+func TestATornPageInsideADatabaseFileIsRepairedFromTheLogAndNeverReturnsWrongRows(t *testing.T) {
+	const rows = 120
+	plan := killPlan{before: rows, after: 120}
 	probe := newDisk(2048)
 	d := probe.seeded(t, rows)
 	checkpointed := int(d.store.Durable().NextPage) * page.Size
-	if _, err := killLateWork(d, killPlan{before: rows, after: 260}); err != nil {
+	if _, err := killLateWork(d, plan); err != nil {
 		t.Fatal(err)
 	}
 	gate := probe.fs.GateSync(diskName)
@@ -390,16 +452,16 @@ func TestATornPageInsideADatabaseFileIsReportedWhenReadAndNeverReturnsWrongRows(
 		t.Fatalf("only %d page writes of the checkpoint overwrite a checkpointed page", len(victims))
 	}
 
-	detected, wholeOld, wholeNew, atOpen := 0, 0, 0, 0
+	repaired, wholeOld, wholeNew, images := 0, 0, 0, 0
 	for vi := 0; vi < len(victims); vi += 1 + len(victims)/9 {
 		for sectors := 1; sectors < page.Size/faultfs.SectorSize; sectors++ {
 			k := newDisk(2048)
 			d := k.seeded(t, rows)
-			atCheckpoint := state(t, d)
 			before := k.onDisk(t)
-			if _, err := killLateWork(d, killPlan{before: rows, after: 260}); err != nil {
+			if _, err := killLateWork(d, plan); err != nil {
 				t.Fatal(err)
 			}
+			committed := state(t, d)
 			gate := k.fs.GateSync(diskName)
 			done := make(chan error, 1)
 			go func() { done <- d.Checkpoint() }()
@@ -407,59 +469,62 @@ func TestATornPageInsideADatabaseFileIsReportedWhenReadAndNeverReturnsWrongRows(
 			c := tornCase{op: victims[vi], sectors: sectors}
 			id, torn, fresh := tornPage(t, k, before, c)
 			k.fs.Crash(faultfs.CrashPlan{
-				Keep: func(_ string, op int) bool { return op == c.op },
+				Keep: func(name string, op int) bool { return name == diskName && op == c.op },
 				Tear: func(string, int) int { return c.sectors },
 			})
 			gate.Release()
 			if err := <-done; !errors.Is(err, ErrPoisoned) || !errors.Is(err, faultfs.ErrCrashed) {
 				t.Fatalf("page %d, %d sectors: the checkpoint cut short by the power failure returned %v", id, sectors, err)
 			}
+			if err := d.Close(); err == nil {
+				t.Fatalf("page %d, %d sectors: Close after the power failure returned nil", id, sectors)
+			}
 			what := fmt.Sprintf("page %d torn after %d sectors", id, sectors)
+			if torn {
+				raw := k.onDisk(t)
+				if err := page.Page(raw[id*page.Size : (id+1)*page.Size]).Verify(); !errors.Is(err, page.ErrChecksum) {
+					t.Fatalf("%s: before restart the page on the disk verifies with %v, want a checksum error", what, err)
+				}
+			}
 			back, err := OpenWith(diskName, k.opts)
 			if err != nil {
-				if !torn {
-					t.Fatalf("%s is a whole page, yet the database does not open: %v", what, err)
-				}
-				if !errors.Is(err, pagestore.ErrCorrupt) || !errors.Is(err, page.ErrChecksum) {
-					t.Fatalf("%s: open failed with %v, want the checksum error wrapped as ErrCorrupt", what, err)
-				}
-				detected++
-				atOpen++
-				continue
+				t.Fatalf("%s: the log holds a full image of the page, yet the database does not open: %v", what, err)
 			}
-			checkErr := back.Check()
-			tb := mustTable(t, back, "users")
-			it, err := tb.Scan(nil)
-			if err != nil {
-				t.Fatal(err)
+			if err := back.Check(); err != nil {
+				t.Fatalf("%s: check after restart: %v", what, err)
 			}
-			for it.Next() {
-				id := it.Row().Values[0].Int()
-				if got := rowText(it.Row().Values); !fresh && (id >= rows || got != rowText(killRow(id))) {
-					t.Fatalf("%s: the scan returned the row %s, which the checkpoint never held", what, got)
-				}
+			if got := state(t, back); got != committed {
+				t.Fatalf("%s: after restart the database does not hold every committed change:\n%s", what, got)
+			}
+			wantRows(t, back, killLateRows(plan))
+			if err := back.store.Verify(); err != nil {
+				t.Fatalf("%s: after restart a page on the disk still fails: %v", what, err)
+			}
+			if rep := back.Recovery(); rep.Reads != 0 {
+				t.Fatalf("%s: redo read %d pages from the disk; every page's first record is an image or an allocation", what, rep.Reads)
+			} else {
+				images += rep.Images
 			}
 			switch {
 			case torn:
-				if !errors.Is(checkErr, pagestore.ErrCorrupt) || !errors.Is(checkErr, page.ErrChecksum) {
-					t.Fatalf("%s: Check gave %v, want the checksum error wrapped as ErrCorrupt", what, checkErr)
-				}
-				detected++
-			case !fresh:
-				if checkErr != nil || it.Err() != nil || state(t, back) != atCheckpoint {
-					t.Fatalf("%s left the old page whole, yet the database is not at its checkpoint: %v %v", what, checkErr, it.Err())
-				}
-				wholeOld++
-			default:
+				repaired++
+			case fresh:
 				wholeNew++
+			default:
+				wholeOld++
 			}
-			back.store.Discard()
+			if err := back.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if n := k.fs.handles(); n != 0 {
+				t.Fatalf("%s: %d handles open at the end", what, n)
+			}
 		}
 	}
-	if detected < 20 || atOpen == 0 || atOpen == detected {
-		t.Fatalf("%d torn pages detected, %d of them at open: the test did not reach both ways of finding one", detected, atOpen)
+	if repaired < 20 {
+		t.Fatalf("only %d of the power cuts left a torn page for restart to repair", repaired)
 	}
-	t.Logf("%d torn pages reported as ErrCorrupt (%d at open, %d on a later read), %d tears that left the old page whole, %d the new page whole", detected, atOpen, detected-atOpen, wholeOld, wholeNew)
+	t.Logf("%d torn pages repaired from full-page images in the log (%d images installed in all), %d tears that left the old page whole, %d the new page whole; every restart held every committed row", repaired, images, wholeOld, wholeNew)
 }
 
 func failSyncNumber(k *disk, n int, run func() error) error {
@@ -507,27 +572,31 @@ func syncsOfACheckpoint(t *testing.T) int {
 	return k.fs.SyncCount(diskName) - before
 }
 
-func settled(t *testing.T, k *disk, what, pre, post string) string {
+func settled(t *testing.T, k *disk, what, pre, post string) {
 	t.Helper()
 	back, err := OpenWith(diskName, k.opts)
 	if err != nil {
-		return "open: " + err.Error()
+		t.Fatalf("%s: the database does not open: %v", what, err)
 	}
-	defer back.store.Discard()
+	defer back.s.Discard()
 	if err := back.Check(); err != nil {
-		return "check: " + err.Error()
+		t.Fatalf("%s: check: %v", what, err)
 	}
-	got := state(t, back)
-	if got != pre && got != post {
-		t.Fatalf("%s: the database opens and checks, yet it is neither the state before the failed checkpoint nor the state it was writing:\n%s", what, got)
+	if got := state(t, back); got != post {
+		if got == pre {
+			t.Fatalf("%s: the database fell back to the checkpoint before the failed one and lost the committed late work", what)
+		}
+		t.Fatalf("%s: the database does not hold exactly the committed work:\n%s", what, got)
 	}
-	return got
+	if err := back.store.Verify(); err != nil {
+		t.Fatalf("%s: a page on the disk fails after restart: %v", what, err)
+	}
 }
 
 func TestAFailedFsyncDuringCheckpointPoisonsTheDatabase(t *testing.T) {
 	syncs := syncsOfACheckpoint(t)
-	if syncs != 3 {
-		t.Fatalf("a checkpoint with free pages made %d fsyncs, the test expects 3", syncs)
+	if syncs != 6 {
+		t.Fatalf("a checkpoint with free pages made %d fsyncs of the data file, the test expects 6: three to write the pages and the free list, three more to put its own restart point on the disk", syncs)
 	}
 	for n := 1; n <= syncs; n++ {
 		what := fmt.Sprintf("fsync %d of %d fails", n, syncs)
@@ -563,21 +632,19 @@ func TestAFailedFsyncDuringCheckpointPoisonsTheDatabase(t *testing.T) {
 		}
 
 		k.fs.Restart()
-		shown := settled(t, k, what+", then a kill and a reopen", pre, post)
+		settled(t, k, what+", then a kill and a reopen", pre, post)
 		k.fs.Crash(faultfs.KeepNone())
-		if again := settled(t, k, what+", then a kill, a reopen and a power cut", pre, post); again != shown && (shown == pre || shown == post) {
-			t.Fatalf("%s: the reopened database showed one state, and a power cut straight after it another", what)
-		}
+		settled(t, k, what+", then a kill, a reopen and a power cut", pre, post)
 
 		k, d, pre, post = poisonSetup(t)
 		if err := failSyncNumber(k, n, d.Checkpoint); !errors.Is(err, ErrPoisoned) {
 			t.Fatal(err)
 		}
-		k.fs.Crash(faultfs.KeepNone())
-		cut := settled(t, k, what+", then a power cut", pre, post)
-		if n == 1 && cut != pre {
-			t.Fatalf("%s: nothing of the failed checkpoint reached the disk, yet after a power cut the database is not at the checkpoint before it: %s", what, cut)
+		if err := d.Close(); !errors.Is(err, ErrPoisoned) {
+			t.Fatalf("%s: Close returned %v", what, err)
 		}
+		k.fs.Crash(faultfs.RandomPlan(int64(n)))
+		settled(t, k, what+", then a power cut that keeps a random half of the unsynced writes", pre, post)
 	}
 }
 
@@ -664,7 +731,7 @@ func TestCloseOfAPoisonedDatabaseSaysPoisonedEvenWhenAnOlderTableHandleKeptWriti
 	k.fs.Crash(faultfs.KeepNone())
 	back := k.open(t)
 	mustCheck(t, back)
-	wantRows(t, back, killRows(50))
+	wantRows(t, back, killRows(60))
 	if err := back.Close(); err != nil {
 		t.Fatal(err)
 	}

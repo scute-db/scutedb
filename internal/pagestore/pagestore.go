@@ -111,6 +111,7 @@ type Store struct {
 
 	free     []core.PageID
 	pending  []core.PageID
+	freedAt  map[core.PageID]uint64
 	listPage []core.PageID
 	status   map[core.PageID]pageState
 
@@ -690,12 +691,32 @@ func (s *Store) Allocate(kind page.Kind) (page.Page, error) {
 	return fresh, nil
 }
 
-func (s *Store) Free(id core.PageID) error {
+func (s *Store) Free(id core.PageID) error { return s.FreeAt(id, 0) }
+
+func (s *Store) FreeAt(id core.PageID, lsn uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.usable(); err != nil {
 		return err
 	}
+	if err := s.freeable(id); err != nil {
+		return err
+	}
+	s.hold(id, lsn)
+	s.stats.Freed++
+	return nil
+}
+
+func (s *Store) CanFree(id core.PageID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	return s.freeable(id)
+}
+
+func (s *Store) freeable(id core.PageID) error {
 	if id == MetaPage {
 		return ErrFreeMeta
 	}
@@ -711,9 +732,145 @@ func (s *Store) Free(id core.PageID) error {
 	if id == s.root {
 		return fmt.Errorf("%w: page %d", ErrFreeRoot, id)
 	}
+	return nil
+}
+
+func (s *Store) hold(id core.PageID, lsn uint64) {
 	s.pending = append(s.pending, id)
 	s.status[id] = stPending
+	if lsn != 0 {
+		if s.freedAt == nil {
+			s.freedAt = map[core.PageID]uint64{}
+		}
+		s.freedAt[id] = lsn
+	}
 	s.dirty = true
+}
+
+func (s *Store) unhold(id core.PageID) {
+	for i, x := range s.pending {
+		if x == id {
+			s.pending = append(s.pending[:i], s.pending[i+1:]...)
+			break
+		}
+	}
+	delete(s.freedAt, id)
+}
+
+func (s *Store) Allocated(id core.PageID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.owned(id) == nil
+}
+
+func (s *Store) grow(id core.PageID) (uint32, int, error) {
+	if uint32(id) >= MaxPages {
+		return 0, 0, ErrFull
+	}
+	filePages, grew := s.filePages, 0
+	for uint32(id) >= filePages {
+		grown := growTo(filePages)
+		if grown <= filePages {
+			return 0, 0, ErrFull
+		}
+		filePages = grown
+		grew++
+	}
+	if err := s.pf.Grow(s.filePages, filePages); err != nil {
+		return 0, 0, err
+	}
+	return filePages, grew, nil
+}
+
+func (s *Store) extend(id core.PageID, filePages uint32, grew int) {
+	s.filePages = filePages
+	s.stats.Grown += grew
+	for g := s.nextPage; g < id; g++ {
+		s.hold(g, 0)
+	}
+	s.nextPage = id + 1
+	s.dirty = true
+}
+
+func (s *Store) EnsureAllocated(id core.PageID, kind page.Kind) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	if id == MetaPage {
+		return fmt.Errorf("%w: page 0 is the meta page", ErrBadPageID)
+	}
+	if uint32(id) >= uint32(s.nextPage) {
+		filePages, grew, err := s.grow(id)
+		if err != nil {
+			return err
+		}
+		if err := s.pf.Write(page.New(id, kind)); err != nil {
+			return err
+		}
+		s.extend(id, filePages, grew)
+		s.stats.Allocated++
+		return nil
+	}
+	st, taken := s.status[id]
+	if !taken {
+		return nil
+	}
+	if st == stFreeList {
+		return fmt.Errorf("%w: page %d is %s and cannot be claimed", ErrNotAllocated, id, st)
+	}
+	if err := s.pf.Write(page.New(id, kind)); err != nil {
+		return err
+	}
+	if st == stFree {
+		for i, x := range s.free {
+			if x == id {
+				s.free = append(s.free[:i], s.free[i+1:]...)
+				break
+			}
+		}
+	} else {
+		s.unhold(id)
+	}
+	delete(s.status, id)
+	s.stats.Reused++
+	s.dirty = true
+	return nil
+}
+
+func (s *Store) EnsureFreed(id core.PageID) error { return s.EnsureFreedAt(id, 0) }
+
+func (s *Store) EnsureFreedAt(id core.PageID, lsn uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	if id == MetaPage {
+		return ErrFreeMeta
+	}
+	if uint32(id) >= uint32(s.nextPage) {
+		filePages, grew, err := s.grow(id)
+		if err != nil {
+			return err
+		}
+		s.extend(id, filePages, grew)
+		s.hold(id, lsn)
+		s.stats.Freed++
+		return nil
+	}
+	if st, ok := s.status[id]; ok {
+		if st == stPending && lsn > s.freedAt[id] {
+			s.unhold(id)
+			s.hold(id, lsn)
+		}
+		return nil
+	}
+	if id == s.root {
+		return fmt.Errorf("%w: page %d", ErrFreeRoot, id)
+	}
+	s.hold(id, lsn)
 	s.stats.Freed++
 	return nil
 }
@@ -759,7 +916,16 @@ func (s *Store) checkpoint() error {
 	nextPage, filePages := s.nextPage, s.filePages
 	grew := 0
 
-	count := func() int { return len(free) + len(s.pending) + len(s.listPage) }
+	var ripe, held []core.PageID
+	for _, id := range s.pending {
+		if at := s.freedAt[id]; at != 0 && at >= s.redoLSN {
+			held = append(held, id)
+		} else {
+			ripe = append(ripe, id)
+		}
+	}
+
+	count := func() int { return len(free) + len(ripe) + len(s.listPage) }
 	var lists []core.PageID
 	for pagesFor(count()) > len(lists) {
 		var id core.PageID
@@ -790,7 +956,7 @@ func (s *Store) checkpoint() error {
 	entries := make([]core.PageID, 0, count())
 	entries = append(entries, s.listPage...)
 	entries = append(entries, free...)
-	entries = append(entries, s.pending...)
+	entries = append(entries, ripe...)
 
 	for i, id := range lists {
 		p := page.New(id, page.KindFreeList)
@@ -846,11 +1012,15 @@ func (s *Store) checkpoint() error {
 	s.nextPage = nextPage
 	s.filePages = filePages
 	s.free = entries
-	s.pending = nil
+	s.pending = held
 	s.listPage = lists
-	s.status = make(map[core.PageID]pageState, len(entries)+len(lists))
+	s.status = make(map[core.PageID]pageState, len(entries)+len(lists)+len(held))
 	for _, id := range entries {
 		s.status[id] = stFree
+		delete(s.freedAt, id)
+	}
+	for _, id := range held {
+		s.status[id] = stPending
 	}
 	for _, id := range lists {
 		s.status[id] = stFreeList
@@ -926,6 +1096,23 @@ func (s *Store) Verify() error {
 		return err
 	}
 	return s.verifyLive(onDisk, entries, lists)
+}
+
+func (s *Store) VerifyPages() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	for id := MetaPage + 1; id < s.nextPage; id++ {
+		if _, listed := s.status[id]; listed {
+			continue
+		}
+		if _, err := readPage(s.pf, id); err != nil {
+			return fmt.Errorf("scutedb/pagestore: page %d on disk: %w", id, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) verifyLive(pagesOnDisk uint32, entries, lists []core.PageID) error {

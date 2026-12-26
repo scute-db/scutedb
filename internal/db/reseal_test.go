@@ -16,7 +16,7 @@ import (
 	"github.com/scute-db/scutedb/internal/table"
 )
 
-func ownedSeed(t testing.TB) ([]byte, map[core.PageID]string) {
+func ownedSeed(t testing.TB) (seedImage, map[core.PageID]string) {
 	t.Helper()
 	disk := hostile.New()
 	d, err := CreateWith(disk.Name, Options{Frames: 64, FS: disk.FS})
@@ -49,8 +49,9 @@ func ownedSeed(t testing.TB) ([]byte, map[core.PageID]string) {
 		t.Fatal(err)
 	}
 	img, ok := disk.FS.Durable(disk.Name)
-	if !ok {
-		t.Fatal("the seed database is not on the fake disk")
+	logImg, logOK := disk.FS.Durable(LogPath(disk.Name))
+	if !ok || !logOK {
+		t.Fatal("the seed database and its log are not on the fake disk")
 	}
 	for _, id := range pages {
 		owners[id] = "tree"
@@ -58,23 +59,33 @@ func ownedSeed(t testing.TB) ([]byte, map[core.PageID]string) {
 			owners[id] = "heap"
 		}
 	}
-	return img, owners
+	return seedImage{data: img, log: logImg}, owners
 }
 
-func openDamaged(t testing.TB, img []byte, id core.PageID, reseal bool, edit func(page.Page)) (*DB, error) {
+func openDamaged(t testing.TB, img seedImage, id core.PageID, reseal bool, edit func(page.Page)) (*DB, error) {
 	t.Helper()
 	disk := hostile.New()
 	f, err := disk.FS.Create(disk.Name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteAt(img, 0); err != nil {
+	if _, err := f.WriteAt(img.data, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := hostile.Patch(f, id, reseal, edit); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l, err := disk.FS.Create(LogPath(disk.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.WriteAt(img.log, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return OpenWith(disk.Name, Options{Frames: 16, FS: disk.FS})
@@ -172,7 +183,7 @@ func TestDamageUnderAValidChecksumStillReachesTheCatalogHeapAndTreeParsers(t *te
 	if first := firstError(pokeDamaged(clean)); first != nil {
 		t.Fatalf("the undamaged seed already fails: %v", first)
 	}
-	clean.store.Discard()
+	clean.s.Discard()
 	type tally struct{ pages, caught, silent int }
 	seen := map[string]*tally{"catalog": {}, "heap": {}, "tree": {}}
 	reached := map[string]bool{}
@@ -184,7 +195,7 @@ func TestDamageUnderAValidChecksumStillReachesTheCatalogHeapAndTreeParsers(t *te
 			errs := []error{err}
 			if err == nil {
 				errs = pokeDamaged(d)
-				d.store.Discard()
+				d.s.Discard()
 			}
 			if first := firstError(errs); !errors.Is(first, page.ErrChecksum) || !errors.Is(first, pagestore.ErrCorrupt) {
 				t.Fatalf("%s page %d, patch %d, old checksum kept: the first error is %v, want the checksum error", owner, id, n, first)
@@ -197,7 +208,7 @@ func TestDamageUnderAValidChecksumStillReachesTheCatalogHeapAndTreeParsers(t *te
 				if p := d.Pool().Pinned(); p != 0 {
 					t.Fatalf("%s page %d, patch %d: %d frames left pinned", owner, id, n, p)
 				}
-				d.store.Discard()
+				d.s.Discard()
 			}
 			if anyIs(errs, page.ErrChecksum) {
 				t.Fatalf("%s page %d, patch %d: the checksum was restamped, yet a read still failed it: %v", owner, id, n, firstError(errs))
@@ -233,8 +244,8 @@ func TestDamageUnderAValidChecksumStillReachesTheCatalogHeapAndTreeParsers(t *te
 	}
 }
 
-func fuzzResealed(f *testing.F, seed []byte) {
-	pages := len(seed) / page.Size
+func fuzzResealed(f *testing.F, seed seedImage) {
+	pages := len(seed.data) / page.Size
 	for p := 0; p < pages && p < 12; p++ {
 		f.Add(uint16(p), uint16(20), []byte{0xFF})
 		f.Add(uint16(p), uint16(4), []byte{0x01})
@@ -257,7 +268,7 @@ func fuzzResealed(f *testing.F, seed []byte) {
 		if anyIs(errs, page.ErrChecksum) {
 			t.Fatalf("page %d was restamped, yet a read failed its checksum: %v", id, firstError(errs))
 		}
-		d.store.Discard()
+		d.s.Discard()
 	})
 }
 

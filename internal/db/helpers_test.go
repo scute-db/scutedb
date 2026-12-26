@@ -81,6 +81,25 @@ func (s *faultSource) Free(id core.PageID) error {
 	return s.inner.Free(id)
 }
 
+func (s *faultSource) FreeAt(id core.PageID, lsn uint64) error {
+	if s.trip() {
+		return errInjected
+	}
+	if at, ok := s.inner.(interface {
+		FreeAt(core.PageID, uint64) error
+	}); ok {
+		return at.FreeAt(id, lsn)
+	}
+	return s.inner.Free(id)
+}
+
+func (s *faultSource) CanFree(id core.PageID) error {
+	if c, ok := s.inner.(interface{ CanFree(core.PageID) error }); ok {
+		return c.CanFree(id)
+	}
+	return nil
+}
+
 type env struct {
 	path string
 	src  *faultSource

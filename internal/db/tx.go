@@ -86,15 +86,7 @@ func (tx *Tx) Commit() error {
 	if tx.done.Load() {
 		return ErrTxDone
 	}
-	tx.d.mu.RLock()
-	defer tx.d.mu.RUnlock()
-	if err := tx.d.usable(); err != nil {
-		return err
-	}
-	if tx.done.Swap(true) {
-		return ErrTxDone
-	}
-	return nil
+	return tx.d.commit(tx)
 }
 
 func (tx *Tx) Abort() error {

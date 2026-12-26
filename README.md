@@ -6,13 +6,15 @@ A *scute* is one of the bony plates that make up a turtle's shell. A shell is
 made of plates; a database file is made of pages. 
 
 
-**Status:** Phases 0, A, B and C complete; Phase D (durability and transactions) has
-started. The engine is a real data store: typed rows in a heap file under
+**Status:** Phases 0, A, B and C complete; Phase D (durability and transactions) is in
+progress. The engine is a real data store: typed rows in a heap file under
 RowIDs that never change, a catalog, unique, non-unique and bitmap indexes
 kept in step with the rows, and a small query layer behind a
-transaction-shaped API. Since `0x13` every page carries a checksum, so a torn
-page is reported instead of read as data, and a failed fsync stops the
-database. The write-ahead log (`0x14`) is next.
+transaction-shaped API. Since `0x13` every page carries a checksum and a failed
+fsync stops the database. Since `0x14` a database is two files, the pages and a
+write-ahead log: `Commit` makes the log durable, and after a kill or a power
+cut every committed change is brought back by replaying the log. Atomicity
+(begin, commit, abort: `0x15`) is next.
 
 **The layers today**, top to bottom. Each layer is built on the ones below it:
 
@@ -22,13 +24,14 @@ queries         conditions -> planner -> operators, one row at a time           
 tables          rows and every index changed together, or not at all            internal/table
 rows | indexes  heap file of rows | B+Tree on disk, bitmaps in memory           internal/heap, record | disktree, bitmap
 buffer pool     a few pages kept in memory, latches, all-or-nothing changes     internal/bufpool, latch
+log | recovery  every change written to a log first; replayed after a crash     internal/wal, recovery
 page store      one file, a free list, checkpoints                              internal/pagestore
 pages           4,096 bytes each, read and written whole                        internal/page, fileio
 ```
 
-What it does not do yet: keep rows written after the last checkpoint through a
-crash, undo a failed change, or keep two transactions out of each other's way.
-Those are the rest of Phase D.
+What it does not do yet: undo a failed or uncommitted change (work that was
+never committed can survive a crash in part), or keep two transactions out of
+each other's way. Those are the rest of Phase D.
 
 ---
 
@@ -51,6 +54,7 @@ make demo-index            # point lookup by a unique index vs a full scan over 
 make demo-bitmap           # low vs high cardinality: bitmap index vs B+Tree index vs full scan
 make demo-query            # Explain plans, index vs seq scan, a million-row streaming scan, update/delete by Where
 make demo-durability       # torn pages caught, what a power cut keeps, a real kill -9, the price of a sync per insert
+make demo-wal              # log records decoded, a torn page repaired, group commit, twenty kill -9 restarts that keep every committed row
 ```
 
 ---
@@ -63,7 +67,7 @@ make demo-durability       # torn pages caught, what a power cut keeps, a real k
 | **A** | Bytes & the B+Tree | **done** |
 | **B** | Persistence — storage manager, buffer pool, locking | **done** |
 | **C** | A real data store — schema, rows, indexes | **done** |
-| D | Transactions — WAL, recovery, 2PL, MVCC | in progress (`0x13` done) |
+| D | Transactions — WAL, recovery, 2PL, MVCC | in progress (`0x13`, `0x14` done) |
 | E | Beyond — LSM engine, Raft, server, query planner | |
 
 ---
@@ -2782,7 +2786,7 @@ Phase D adds the write-ahead log, undo, recovery, locking and versions.
 Deliberate, each one is a later step:
 
 - A torn page is not detected → `0x13` (page checksums)
-- A crash between two checkpoints can lose changes → `0x14` (write-ahead log)
+- ~~A crash between two checkpoints can lose changes~~ → fixed in `0x14` (write-ahead log: every committed change survives)
 - `Commit` only marks the handle finished, `Abort` is not supported, and a failed multi-row statement keeps the rows it already changed → `0x15` (undo)
 - Nothing repairs half-done work after a crash → `0x16` (recovery)
 - No isolation between transactions → `0x17` to `0x1A` (anomalies, locking, MVCC, isolation levels)
@@ -2809,6 +2813,10 @@ disk proves which writes a power cut keeps; and a database promises only what
 its last finished `Checkpoint` wrote. A crash at a quiet moment falls back to
 exactly that. A crash in the middle of a checkpoint can leave a mix of old and
 new rows that nothing reports, until the log of `0x14`.
+
+This section describes the code as it stood at `0x13`. Since `0x14` the
+database runs on top of the log, so `make demo-durability` now prints the
+picture after `0x14`, and the outputs quoted below are the `0x13` ones.
 
 #### Page checksums
 
@@ -3452,6 +3460,564 @@ frames carry their own checksums. ZFS and btrfs checksum every block.
 - The fake disk tears a write as a prefix of its sectors; a real drive can land a
   later sector without an earlier one.
 
+### `0x14` Write-ahead log
+
+A *log* is a diary the database writes **before** it acts. Before a page in the
+data file may change on disk, a short note saying what changed is added to the
+end of one file and made durable. If the power fails, the diary says what to do
+again. This is the *write-ahead log* (WAL).
+
+Why bother? Pages sit all over the data file, and making one durable costs a
+write plus an `fsync` (the call that asks the operating system to put bytes on
+the drive for real). A change to a B+Tree split touches three pages; a commit
+that had to force all three would pay for three. With a log, the commit forces
+one record at the end of one file, and the pages follow later, in any order.
+
+**In short:** a database is now two files, `name` (the pages) and `name.wal`
+(the log). Every *mini-transaction* (one structural step, rule C5) writes one
+log record holding a full image or a byte diff of each page it changed. The
+pool never writes a page before the log covers it. `Commit` makes the log
+durable and writes no page. A checkpoint flushes everything and notes where
+restart must begin. Opening a database replays the log ("redo") and ends with a
+checkpoint.
+
+**What is promised now (rule C10).** When `Commit` has returned, every change
+made before it survives a kill and a power cut. In `0x13` the promise was
+"back at the last checkpoint"; a crash between two checkpoints now loses
+nothing that was committed. Below that line: every mini-transaction whose log
+record was on disk when the power failed is fully there after restart, and
+every tree and every heap passes its own `Validate`. There are no transactions
+yet, so work that was *not* committed may come back in part (see "What a crash
+can still do"). Undo, and "all of a transaction or none of it", arrive in
+`0x15` and `0x16`.
+
+#### Two files, and what Commit does
+
+```
+accounts.db        the page store of 0x09 - 0x13: 4096-byte pages, a meta page, checksums
+accounts.db.wal    the log: a 32-byte header, then records back to back
+```
+
+`db.Create(path)` and `db.Open(path)` go through `recovery.Create` and
+`recovery.Open` on the file system given in `Options.FS`. `db.LogPath(path)` is
+`path + ".wal"`. A data file whose log is missing is refused with `ErrNoLog`,
+and nothing is written.
+
+```
+tx.Insert / Update / Delete    change pages in the buffer pool; each step appends
+                               one record to the log's buffer in memory
+tx.Commit                      log.FlushAll(): write the buffer to the end of the
+                               log file, fsync it, return. no page is written.
+db.Checkpoint                  write every changed page, fsync, note the restart
+                               point (the protocol is below)
+```
+
+An everyday picture: a shop that writes every sale in a till roll first and
+tidies the shelves later. The till roll is the truth. If the lights go out,
+the shelves are put right from the roll.
+
+`Commit` flushes the whole log, not only its own records, so a row written
+through a plain table handle (`db.Table(name).Insert`) becomes durable with the
+next `Commit` or `Checkpoint` of anyone. A test checks that one `Commit` after
+100 inserts makes exactly 1 `fsync` of the log, 0 of the data file, 0 page
+writes, and that a second `Commit` with nothing new makes none.
+
+A write that returned `nil` is still not durable by itself. That is "the lie of
+`Write()`" from `0x13`, now with a way out: rows written and never committed
+are gone after a power cut (when nothing else forced the log out), and rows
+that were committed are all there.
+
+#### The log file
+
+One append-only file. A 32-byte header (`SCUTEWAL`, version 1, its own CRC),
+then records back to back. Every number is big-endian.
+
+```
+record   offset size  field
+         0      4     length        41 + payload
+         4      4     crc32c        over every byte after this field
+         8      8     lsn           the record's own byte offset
+         16     8     prevRecLSN    the record just before it (a chain)
+         24     1     type          1 MTR, 2 CKPT_BEGIN, 3 CKPT_END
+         25     8     txn           0 for now
+         33     8     txnPrevLSN    0 for now
+         41     ...   payload
+```
+
+An *LSN* (log sequence number) names a record by its byte offset, so a smaller
+LSN means "earlier". `Append` copies a record into memory and returns its LSN.
+`Tail()` is where the next record goes. `FlushedLSN()` is an *end* offset: a
+record is durable when its end is at or below it. `Flush(lsn)` returns once the
+record that *starts* at `lsn`, and everything before it, is on disk.
+
+`Open` stops at the first record that fails a check (length, CRC, `lsn` equal
+to its offset, `prevRecLSN` naming the record before), cuts the file there,
+**writes the bytes it just read back to the file**, `fsync`s, and only then
+trusts it. It issues the cut **every time**, even when the file already looks
+the right length: if an earlier `Open`'s `fsync` failed, its cut can sit in the
+OS cache and look done while the old tail is still on the disk. A test plants
+exactly that. So a torn or damaged tail is simply a shorter log.
+
+Why write back bytes that are already there? Because reading a byte does not
+prove the disk has it. After a failed `fsync` the operating system can keep the
+bytes in its cache, mark them "clean", and never write them (the *fsyncgate*
+story below). A later `fsync` then skips them. If `Open` trusted such bytes,
+everything appended afterwards would sit behind a hole on the disk, and the
+next power cut would cut the log at the hole. It is like copying your notes out
+again before you build on them, instead of trusting a photo of the page. A
+write makes the bytes "dirty" again, so the `fsync` that follows really puts
+them on the disk. The cost is one extra pass over the log (in 1 MiB pieces):
+opening a 64 MiB log took 46 ms with the write-back and 34 ms without.
+
+The log core has 100% coverage, a crash model with 5,279 power cuts and a
+fuzzer.
+
+`Close` writes whatever is still in the buffer. `Discard` (new) closes without
+writing it: a database that is poisoned or broken must not make half of a
+failed catalog write durable on its way out.
+
+#### One mini-transaction, one record
+
+A mini-transaction (MTR) groups every page change of one structural step, such
+as a whole B+Tree split. Its record's payload:
+
+```
+flags u8 (bit 0: undo present) | [undo length u32 | undo bytes] | entry count u16 | entries...
+
+entry   kind u8 | page id u32 | ...
+  ALLOC 1        page kind u8                 redo formats the page as new
+  FREE  2        (nothing)                    the page goes back to the store
+  IMAGE 3        the whole 4096-byte page     a full-page image (FPI)
+  DIFF  4        range count u16, then per range: offset u16 | length u16 | bytes
+```
+
+Inside a record the ALLOCs come first, then one IMAGE or DIFF per changed page,
+then the FREEs. The undo bytes (set by `MTR.SetUndo`) are carried but not read
+yet; `0x15` gives them a meaning. From `make demo-wal`:
+
+```
+creating a B+Tree allocates its root leaf:
+record at LSN 146: type MTR, 62 bytes (41 header + 21 payload), 2 entries
+  ALLOC page 1 as a btree-leaf page
+  DIFF  page 1: 1 changed byte ranges        <- the diff is from a freshly formatted page
+         at    9,   1 bytes: 18
+
+after a checkpoint, the first change to the root logs all of it:
+record at LSN 334: type MTR, 4145 bytes (41 header + 4104 payload), 1 entries
+  IMAGE page 1: the whole 4096-byte page
+
+the next change to the same page logs only the bytes that moved:
+record at LSN 4479: type MTR, 84 bytes (41 header + 43 payload), 1 entries
+  DIFF  page 1: 3 changed byte ranges
+         at    7,   5 bytes: 02 00 20 0F E9
+         at   28,   4 bytes: 0F E9 00 0C
+         at 4073,  12 bytes: 62 61 6E 61 6E 61 00 00 00 07 00 02   ("banana", its RowID)
+```
+
+`Commit` of an MTR builds the record **while it still holds every write
+latch**, appends it, sets each changed frame's *pageLSN* (the LSN of the last
+record that changed it, kept in memory) and marks it dirty, and only then
+unlatches and unpins. A diff is computed from the *before-image*, the copy of
+the page taken when the MTR write-latched it. An MTR that changed nothing logs
+nothing. If the record cannot be written, the MTR rolls back exactly like
+`Abort`.
+
+One row operation is **several** records: an insert into a table with two
+indexes is one record for the row in the heap and one for each index entry.
+Dropping a table logs one FREE record per page (`table.FreePage`), so restart
+frees the pages again.
+
+#### Torn pages, and the two answers
+
+A drive writes 512-byte *sectors* all or nothing, but a 4096-byte page is eight
+of them. A power cut in the middle of a page write leaves a *torn page*: some
+sectors new, some old. `0x13`'s checksum makes it an error. Now the log repairs
+it. The first change to a page after it became clean is logged as a **full-page
+image**, so redo can rebuild the page from the image alone and never needs to
+read the torn copy (`pool.Install` writes the image into a frame without reading
+the disk). That is Postgres's `full_page_writes`.
+
+InnoDB answers the same problem the other way round, with the *doublewrite
+buffer*: every page is first written, with an `fsync`, to a scratch area, and
+only then to its real place. Its log stays small (no images), but every page is
+written twice.
+
+Through the database: a test cuts the power inside a checkpoint, keeps exactly
+one of its page writes and tears it after 1 to 7 sectors. 42 such cuts. Each
+time the page on disk fails its checksum before restart; restart opens, the
+full `Check` passes, every committed row is there, `Verify` of the file passes,
+and redo read 0 pages from the disk. In `0x13` the same test expected
+`ErrCorrupt`.
+
+#### The write-ahead rule
+
+**The pool never writes a dirty page until the log is durable up to that page's
+pageLSN.** One place enforces it: the function every page write goes through
+(eviction, `Flush`, `FlushAll`, write-through `Unpin`). It reads the pageLSN
+under the frame's read latch and calls `log.Flush(pageLSN)` first if needed. A
+failed log flush stops the page write and leaves the page dirty.
+
+A test wraps the fake disk's files and checks every data-page write against the
+*durable* bytes of the log: 1,147 page writes, 118 log fsyncs, 1,060 writes of
+logged pages checked, none early. A pool with a log refuses `Unpin(f, true)`
+with `ErrUnlogged`: every change must go through an MTR.
+
+This rule is why a small pool is safe now. A pool that runs out of frames
+writes pages long before any checkpoint (it *steals* them). In `0x13` the
+kill -9 test had to refuse such a run. Now the same child, with 12 frames, 366
+evictions and 257 early page writes, is killed and comes back with all 2,700
+committed rows.
+
+#### Dirty pages and "clean"
+
+The pool keeps a *dirty page table* (DPT): each page changed since it was last
+known clean, with its *recLSN* (the first record that dirtied it). A page leaves
+the table only when a write of its latest version was followed by an `fsync`
+(rule C12: a write without an `fsync` can still tear). The FPI decision ("is
+this page in the table?") is made under the page's write latch (C14).
+
+#### Checkpoint (the quiesced form of C12)
+
+`db.Checkpoint` takes the database gate and every table's lock, so no MTR runs,
+and then:
+
+```
+0  only if the DPT has more entries than one CKPT_BEGIN holds (87,375):
+   pool.FlushAll(); mark := pool.WriteMark(); pagestore.Sync(); pool.MarkSynced(mark)
+                                    every page is written and fsynced, so the DPT is empty
+1  redoLSN := log.Tail()
+2  append CKPT_BEGIN { redoLSN u64, nextTxnID u64 (0), ATT count u32 (0), DPT count u32, (page u32, recLSN u64)... }
+3  pool.FlushAll()                  every dirty page written (each after its log)
+4  log.FlushAll()
+5  mark := pool.WriteMark(); pagestore.Checkpoint(); pool.MarkSynced(mark)
+                                    the store's first fsync makes step 3 durable
+6  append CKPT_END { beginLSN u64 } and flush it
+7  store.SetRedoLSN(redoLSN); store.SetCkptLSN(endLSN)      memory only
+8  pagestore.Checkpoint() once more   (db only) the restart point is on disk now
+```
+
+Steps 0-7 are `recovery.Checkpoint`. After step 7 the data file's restart point
+lags one checkpoint behind, which is safe (restart reads a little more log).
+`db` adds step 8 so that restart really begins at the last checkpoint, and so
+that the pages of a dropped table are reusable as soon as the DDL returns: a
+freed page becomes reusable only once the durable restart point has passed its
+FREE record (C13). The price: a checkpoint makes 6 `fsync`s of the data file
+where `0x13` made 3. A power cut between step 7 and step 8 just leaves the
+lagging form. DDL still ends with a checkpoint, because `SetRoot` is not logged.
+
+A test watches the order on the fake disk: every dirty page written before the
+data fsync, the log durable past CKPT_BEGIN before it, past CKPT_END after it.
+
+Step 0 exists because the DPT has no upper bound: a page stays in it until a
+data `fsync` follows its write, and only a checkpoint does that, so the table
+grows with every page changed since the last checkpoint, whatever the pool
+size. CKPT_BEGIN is one log record of at most 1 MiB, room for 87,375 entries
+(about 341 MB of changed pages). Before step 0 existed, a bigger table made
+`Checkpoint` fail, then `Close`, then every later `Open` (restart ends with the
+same checkpoint, after redo has rebuilt the same table). Now the checkpoint
+first writes and `fsync`s the pages, which empties the table, and the record
+is small. Restart's last checkpoint takes the same path. Checked at full size
+once, on real files: 87,475 rows of about 2.1 KB in one commit with a 256-frame
+pool (100 more rows than the record has room for pages), then
+Checkpoint, Close and Open. All three worked and the rows were there. That run
+took 225 s, so it is not part of the test suite; the suite lowers the limit
+instead (see "How it is tested").
+
+#### Page lifetimes (C13)
+
+`pagestore.Allocate` writes a fresh page and moves "next page" in memory; none of
+that is logged by the store. So ALLOC entries carry the page kind, and redo
+calls the idempotent `pagestore.EnsureAllocated(id, kind)` and formats the page
+itself. FREE entries are redone with `EnsureFreedAt(id, lsn)`. Analysis finds
+each page's **last** ALLOC or FREE in the window. Redo skips all of a page's
+records before its last ALLOC, and all of them if its last op is a FREE.
+
+#### Restart (C16, without undo yet)
+
+```
+pagestore.OpenFile -> wal.Open -> analysis -> lifetimes -> physical redo -> checkpoint
+   -> sync the directory -> read the catalog from the redone pages
+   -> open heaps (rebuild free-space maps) and trees, rebuild bitmap indexes -> accept work
+```
+
+- **Analysis** reads from the data file's restart point to the end of the log:
+  it notes each page's last ALLOC/FREE and the last complete checkpoint.
+- **Redo** replays whole records only: ALLOC formats, IMAGE is installed
+  without reading, DIFF is applied to the page as it stands. It needs no
+  catalog: it works on page ids.
+- **A full flushing checkpoint**, before anything new may start.
+- Only then does `db` read the catalog. Bitmap indexes live in memory and are
+  rebuilt from the rows redo brought back; a test checks a bitmap lookup after
+  a power cut.
+
+`db.Recovery()` reports what restart did. After a kill with 60 committed rows
+in the log it shows images and diffs applied; after a clean `Close` it shows 0
+records replayed; after a checkpoint and 5 more committed inserts it starts
+exactly at that checkpoint.
+
+Redo is safe to repeat: every page's first record in the window is an image or
+an allocation. The crash sweeps assert that redo read 0 pages from disk.
+
+#### Group commit
+
+One flusher goroutine does all log writing; callers that arrive while an
+`fsync` runs share the next one. The tests have no sleeps: a gate on the fake
+disk holds fsync #1, a hook reports when N more committers are asleep, the gate
+opens, and the count must be exactly 2 fsyncs. Through `db` (`tx.Insert` +
+`tx.Commit` per goroutine) this is checked with 1, 2, 16 and 48 waiting
+committers. A failed log `fsync` poisons the log, and through it the database:
+`Commit` returns `ErrPoisoned`, the transaction stays open, nothing retries the
+fsync, and only a reopen gets the database back (the 2018 *fsyncgate* story:
+after a failed `fsync` Linux marks the cached pages clean, so a second `fsync`
+says "ok" without writing them). The reopen is safe because `Open` writes the
+log back before it trusts it (see "The log file" above): rows committed after
+the reopen survive a later power cut, and so does a checkpoint. The rows of the
+commit that *failed* are another matter: they were never promised, and they
+come back if the cache still held them and are gone if the power went first.
+
+**Measured** on an Apple M1 Pro, APFS, real files, shared machine.
+
+```
+through the database (go test -bench, 300 commits per line)
+
+  one row, then                      time per row    rows per second
+  Commit (1 committer)               4.32 ms         232       268 log bytes per commit
+  Checkpoint                         26.74 ms        37
+
+  committers   time per commit   commits per second   commits per fsync
+   1           4.32 ms           232                  1.00
+   4           2.01 ms           498                  2.00
+  16           0.62 ms           1,618                7.90
+  64           0.16 ms           6,377                30.0
+
+restart (fake disk, so this is CPU only)
+  1,000 committed rows in the log     2,000 records,   259 KiB    2.4 ms
+  10,000 committed rows in the log   20,000 records, 2,508 KiB   17.7 ms
+```
+
+A commit costs one `fsync`, about 4 ms here, however many rows it covers. A
+checkpoint per row costs 6.2 times that, because it writes pages and makes
+several fsyncs. And commits share: 64 committers got 27 times the commits per
+second of one. From `make demo-wal`: 200 rows with a Checkpoint after each
+wrote 609 pages and 2,531,241 log bytes (a full image of each page after every
+checkpoint); with a Commit after each, 0 pages and 90,006 log bytes.
+
+The same two questions one layer down (`internal/recovery`, three runs each):
+
+```
+make one 64-byte change durable
+  append to the log + fsync           3.95 - 4.04 ms     118 log bytes per change
+  no log: write the page + fsync      3.86 - 4.16 ms
+
+group commit (MTR + Commit per goroutine)
+  committers   time per commit    commits per fsync
+   1           3.85 - 4.25 ms     1.01
+   4           1.85 - 2.18 ms     2.00
+  16           0.46 - 0.49 ms     7.90 - 8.11
+  64           0.13 - 0.14 ms     27.3 - 30.0
+```
+
+#### What a crash can still do
+
+Without undo, the durable log can end between two records of one operation,
+if that operation was not committed. Three honest pictures, each pinned by a
+test that cuts the log at **every** record:
+
+- **Rows.** 14 operations, 46 records. The 15 cuts at an operation boundary
+  reopen exactly as the model stood there and pass the full `Check`. The 31
+  cuts inside an operation reopen, every tree and heap validates on its own,
+  and every row holds a value that was written; 28 of them fail the full
+  `Check`, because a row is there and one of its index entries is not.
+- **DDL.** Create table, drop table, create index, drop index: 172 cuts. Every
+  one reopens with the tables and rows of before or after the DDL, never
+  between. 12 pass `Check`; 160 leave pages that nothing owns (`ErrLeaked`):
+  a half-built index, or a dropped table whose pages were not all freed yet.
+- **A catalog larger than one heap record** (4,014 bytes) is stored in several
+  records, and each is its own log record. Of 6 places to cut the log inside
+  one `CREATE TABLE` on such a catalog, 5 open and 1 stops with
+  `ErrBadCatalog`. This is a real limit until DDL can be undone.
+
+`db.Validate()` (new) is the check that matches this step's promise: the
+catalog heap, every table's heap and trees, the checksum of every page in use
+as it is **on the disk**, and no cross-checks. The last part reads the file,
+not the buffer pool: the meta page, the free-list pages, and every allocated
+page (`pagestore.VerifyPages`, new). A page that is free, or freed and waiting
+for a checkpoint, holds no data and is skipped. So a page that went bad on the
+disk is found even while a good copy of it is still cached. `db.Check()` is the full check; it needs every operation whole.
+
+#### How it is tested
+
+Through the database (`internal/db`):
+
+- **Seeded crash model, large pool** (2,048 frames, 40 seeds): 6,811 row
+  changes, 1,286 commits, 628 checkpoints, 213 index drops and rebuilds, 345
+  clean reopens, 432 kills, 689 power cuts (keep none, keep all, random halves
+  with torn sectors). The model notes the log position after every operation.
+  Every crash reopened with exactly what was committed, checkpointed or made
+  durable by DDL; the 2,240 changes after that point were gone.
+- **Small pool** (3 frames, 20 seeds, every crash plan): 256 kills and 396
+  power cuts. 413 reopened exactly at an operation boundary at or after the
+  last commit; 239 found the log cut inside one operation, and there every
+  structure validated on its own and no row held an unwritten value.
+- **60 kills between commits** with a 3-frame pool: all opened; 40 inside an
+  operation, 20 at a boundary.
+- **Power cut inside a checkpoint**: 60 cuts each keeping a random half of the
+  checkpoint's page writes (201 in all): every one reopened exact. A transfer
+  between two accounts, cut 4 ways: 2 of the cuts leave half of the transfer
+  in the data file alone, and all 4 restarts show the whole transfer. In
+  `0x13` the same test had to show 2 files with money made or lost.
+- **Real kill -9** (5 child processes): rows checkpointed, more committed,
+  more written and never committed, SIGKILL. Each reopened with exactly the
+  committed rows; the largest replayed 10,281 log records. A sixth child with a
+  12-frame pool that wrote 257 pages early came back with all 2,700 rows.
+- **Concurrent writers** under `-race`: 6 goroutines on two tables, a commit
+  after every row, the power cut while they run: every row whose `Commit` had
+  returned is there.
+- **Damaged logs**: 185 logs with a flipped bit or a cut opened and validated
+  (183 of them damaged after the last checkpoint, where a damaged record is
+  just the end of the log and the database must open); 5 with damage in the
+  header or at the restart point were refused. `FuzzOpenNeverPanicsOnADamagedLog` ran 1,100,378 times
+  in 60 s, `FuzzAnyCrashReopensTheDatabaseWithExactlyItsCommittedWork`
+  18,660 times, no failure. An earlier run of the second one found a
+  flaw in the *test's* model (an update that changes nothing logs nothing, so
+  two model states shared one log position); the input is kept as a seed.
+- **Fsync failures**: each of a checkpoint's 6 data fsyncs fails in turn; a log
+  fsync fails inside `Commit`. Always `ErrPoisoned`, never a retry, and the
+  reopened database holds every committed row.
+- **Reopening after a failed log fsync** (4 tests): the fsync of a commit
+  fails, then Close and Open, or a kill and Open; or the first or the second
+  log fsync of `Open` itself fails and `Open` is tried again. Each time more
+  rows are committed, the power is cut, and every one of them must be there;
+  a checkpoint and a clean Close after the reopen must leave a file that still
+  opens after a power cut. Before the write-back in `Open`, 60 of 60 such rows
+  were lost and the checkpointed file never opened again.
+- **A dirty page table that does not fit** (2 tests through `db`, 3 in
+  `recovery`): the limit is lowered from 87,375 to 32 (16 in `recovery`) for
+  the test, more pages than that are changed, and Checkpoint, Close, a power
+  cut and two restarts must all work with every committed row present.
+- **A damaged page under a good cached copy**: one byte of a table's heap page
+  is flipped in the file after a checkpoint; `Validate` must report a checksum
+  error.
+
+One layer down (`internal/recovery`, `internal/bufpool`, `internal/wal`):
+
+- **Crash sweep**: 200 runs of random work on a Coarse tree, a Crabbing tree
+  and a heap through a 20-frame logging pool. 216,449 operations, 1,000 power
+  cuts (204 KeepNone, 204 KeepAll, 203 KeepPrefix, 389 RandomPlan with torn
+  sectors; 182 inside a checkpoint's data `fsync`, 174 after it but before
+  CKPT_END was durable, 133 after a clean `Close`, 179 inside a log flush, 272
+  followed by a second cut inside restart's own checkpoint). 185 data pages
+  were torn by the cuts and all repaired. Redo installed 11,097 images, applied
+  33,013 diffs, formatted 2,191 pages, skipped 418 entries, read 0 pages.
+- **Cut anywhere**: 40 seeds, a power cut at a random `fsync` or at any data or
+  log write, one restart in three cut again.
+- Unit tests for the record format, the image/diff choice, the DPT, the WAL
+  rule, `Install`, `Redo`, every analysis error, `Create` cut at each fsync.
+- Fuzzers: `FuzzDecodeLogRecordNeverPanicsAndRoundTrips` 3,866,717 runs,
+  `FuzzCheckpointRecordsNeverPanicAndRoundTrip` 1,090,382 runs in 60 s each.
+
+**Bugs planted on purpose.** 24 realistic bugs were put into this step's new
+code one at a time, each in a copy of the tree and each still compiling: Commit
+without the flush; the transaction marked done before the flush; a poisoned
+log not treated as poison; a failed commit that does not poison; a checkpoint
+that leaves its restart point in memory; a poisoned or a broken database that
+flushes on Close instead of discarding; `Discard` that writes the tail (in
+`recovery` and in `wal`); a running flush told "closed"; DDL frees that are
+not logged; a missing log reported as a missing database; Open without its
+directory sync; `SyncParent` bypassed; `Check` blind to leaked pages; an
+unallocated owned page called a leak; `Validate` skipping tables, trees or the
+heap; the `Source` option ignored; Create without its checkpoint; Close not
+mapping a failed fsync to poison; the restart report dropped; usability
+checked after the flush. 23 were caught by the tests as they stood. One was
+not (a broken database flushing on Close), and a new test now catches it.
+The pool half had its own 15 planted bugs and a 267-change mutation pass.
+
+Coverage: `db` 95.6%, `wal` 100%, `recovery` 98.3%, `table` 97.8%, `bufpool`
+99.5%, `pagestore` 99.2%. `go test ./internal/db` takes about 28 s.
+
+#### The `0x13` tests that changed
+
+Rule C10 changed the promise, so the tests that said "back at the last
+checkpoint" now say "every committed change". None was deleted. The main ones:
+
+| `0x13` test said | it now says |
+|---|---|
+| rows never checkpointed are gone after a power cut | rows committed but never checkpointed survive; rows never *committed* are gone |
+| checkpointed rows survive every crash plan | checkpointed and committed rows survive every crash plan |
+| a kill falls back to the checkpoint | a kill loses nothing; redo brings back every committed row |
+| a torn page is reported when read | a torn page is repaired from the log |
+| a real kill -9 keeps exactly the rows of the last checkpoint | it keeps every committed row and drops the uncommitted ones |
+| the kill child refuses to say ready when its pool wrote pages early (2 tests) | the child is killed anyway and comes back whole |
+| random work with crashes reopens at the last checkpoint (test and fuzzer) | it reopens with exactly the committed work |
+| a small pool loses nothing checkpointed when no late write survives | a small pool loses nothing committed under any crash plan |
+| before the log, a cut inside a checkpoint can leave half a transfer (3 "before the log" tests) | with the log it never does (3 "with the log" tests) |
+| a failed checkpoint fsync leaves the state before or after | it leaves the committed state |
+
+Three tests count things that moved: a checkpoint's data fsyncs (3 to 6), the
+directory syncs and files of Create and Open (two files now), and the rows left
+after a poisoned Close (the committed ones stay). The full list, test by test
+with reasons, is in the integration notes of this step.
+
+#### How the real ones do it
+
+- **Postgres** writes one WAL record per low-level operation, each with
+  `xl_prev` and a CRC-32C. Every page header holds the LSN of its last change
+  (`pd_lsn`), so redo skips records a page already has. `full_page_writes`
+  puts a page image in the WAL the first time a page changes after each
+  checkpoint. Its checkpoints are fuzzy (ScuteDB gets there in `0x16`). A
+  commit is a WAL flush; `commit_delay` and `commit_siblings` tune how long it
+  waits for company, which is group commit.
+- **MySQL InnoDB** groups the redo of one mini-transaction (`mtr_t`, the name
+  ScuteDB borrows), uses a byte-offset LSN, and handles torn pages with the
+  doublewrite buffer instead of images. `innodb_flush_log_at_trx_commit=1`
+  is "fsync the log at every commit"; 2 and 0 trade the last second for speed.
+- **SQLite** in WAL mode appends whole new page versions to the `-wal` file
+  (the same two-file shape as here) and readers look there first; a checkpoint
+  copies pages back. There are no diffs and no redo pass: the log *is* the
+  newer pages.
+
+#### Known limits
+
+- **No undo.** Uncommitted work can survive a crash in part, a crash inside
+  DDL can leak pages, and a catalog larger than one heap record can be left
+  unreadable (all three are measured above). `0x15` and `0x16` fix them.
+- **`Commit` is a log flush, not a transaction.** It makes everything written
+  so far durable, by anyone. `Abort` still returns `ErrNotSupported`.
+- **Checkpoints are quiesced**: nothing else runs during one. `0x16` makes
+  them fuzzy. A checkpoint also costs 6 data fsyncs now (see step 8).
+- **No pageLSN on disk.** The page header has no room left, so redo cannot ask
+  a page "do you already have this change?" It relies on every page's first
+  record in the window being an image or an allocation, and replays everything
+  from there.
+- **The log only grows**: no segments, no trimming of records before the
+  restart point. `Open` reads all of it and writes all of it back, so opening
+  gets slower as the log grows (46 ms for 64 MiB here).
+- A new database refuses to be created over a log file that already exists,
+  and leaves the new, empty data file behind; remove both files and try again.
+- After a failed log `fsync` and a kill without a power cut, the OS cache can
+  still show log bytes the disk never got. `Open` uses them, but only after
+  writing them back and `fsync`ing, so nothing later depends on bytes the disk
+  lacks. What stays odd: a `Commit` that returned `ErrPoisoned` can still show
+  up after the reopen. A test pins it at the database level: after a failed
+  `Commit` and a kill, all of its rows are there; after a power cut, none.
+  The data file has no such write-back: a failed data `fsync` poisons the
+  store, and the log replays those pages at the next restart.
+- If a logged FREE fails at the pool after the record is written, the record
+  says freed and the page is not; restart will free it. A test shows it for a
+  `DROP INDEX` whose frees were refused.
+- `SetRoot` is not logged; DDL (which sets roots) must checkpoint.
+- `NextTxnID` and the ATT are written as zero until `0x15`.
+- Records hold at most 4,096 entries and 1 MiB; a checkpoint's DPT is limited
+  to 87,375 pages and its ATT to 65,531 transactions. A bigger DPT is handled
+  (step 0 of the checkpoint: write and fsync the pages first). That works
+  because checkpoints are quiesced; a fuzzy checkpoint (`0x16`) will have to
+  split the table over several records instead. The DPT itself is still an
+  unbounded map in memory, one entry per page changed since the last checkpoint.
+- `Validate` holds the page store's lock while it reads every page in use, so
+  page reads and writes of other goroutines wait for it.
+- `go test -race ./internal/db` takes about 110 s here, more than the
+  ~90 s this project aims for: every crash case now replays a log.
+
 ---
 
 ## Layout
@@ -3470,8 +4036,8 @@ internal/
   slots/            fixed-size, aligned record slots inside a page
   btree/            in-memory B+Tree: search, insert, split, range scans, delete
   nodepage/         the on-disk byte layout of a B+Tree node
-  pagestore/        page allocation, free list, meta page (format v2), checkpoints, poisoning after a failed fsync
-  bufpool/          buffer pool: frames, pins, latches, mini-transactions, LRU / Clock / LRU-K
+  pagestore/        page allocation, free list, meta page (format v2), checkpoints, poisoning after a failed fsync, idempotent allocate and free for redo, VerifyPages
+  bufpool/          buffer pool: frames, pins, latches, mini-transactions, LRU / Clock / LRU-K, logging (full-page images, diffs, the write-ahead rule)
   disktree/         the B+Tree on disk: nodepage pages reached through the pool, coarse lock or latch crabbing
   heap/             heap file: slotted pages, stable RowIDs, forwarding slots, free space map
   latch/            lock striping, ordered locking, a cancellable mutex
@@ -3480,9 +4046,11 @@ internal/
   table/            a table: heap + unique, non-unique and bitmap indexes, one maintain path, row expressions, the checker
   bitmap/           roaring bitmap: array and bitmap containers, set operations, strict Decode
   exec/             Volcano operators (SeqScan, IndexScan, BitmapAnd, Filter, Project, Limit), predicates, a small planner, Explain, Update/Delete by Where
-  db/               a database file: catalog rows behind a fixed head page, DDL, checkpoint, page accounting, Begin/Tx, Options.FS, poisoning
+  db/               a database file: catalog rows behind a fixed head page, DDL, checkpoint, page accounting, Begin/Tx, Options.FS, poisoning, opens through recovery (data file + .wal), Commit = log flush
   faultfs/          fake disk: page cache vs disk, power cuts, torn sectors, failed and gated fsync (0x13)
   hostile/          test helper: a store on the fake disk, and page edits that keep or restamp the checksum (0x13)
+  wal/              the write-ahead log file: records, group commit, torn-tail cut, poisoning, Discard (0x14)
+  recovery/         checkpoint (quiesced), restart: analysis, page lifetimes, physical redo; the Store db opens through (0x14)
 ```
 
 ## Conventions

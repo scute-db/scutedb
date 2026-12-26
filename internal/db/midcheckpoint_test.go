@@ -50,7 +50,10 @@ func cutACheckpointAtItsFirstFsync(t testing.TB, k *disk, d *DB, keep func(write
 		}
 	}
 	kept := keep(ops)
-	k.fs.Crash(faultfs.CrashPlan{Keep: func(_ string, op int) bool { return kept[op] }})
+	if n := len(k.pendingLog(t)); n != 0 {
+		t.Fatalf("%d log writes are still unsynced when the checkpoint reaches its first data fsync: the log must be durable before it", n)
+	}
+	k.fs.Crash(faultfs.CrashPlan{Keep: func(name string, op int) bool { return name == diskName && kept[op] }})
 	gate.Release()
 	if err := <-done; !errors.Is(err, ErrPoisoned) || !errors.Is(err, faultfs.ErrCrashed) {
 		t.Fatalf("the checkpoint cut by the power failure returned %v", err)
@@ -61,19 +64,19 @@ func cutACheckpointAtItsFirstFsync(t testing.TB, k *disk, d *DB, keep func(write
 	return ops
 }
 
-func TestBeforeTheLogAPowerCutInsideACheckpointCanLeaveHalfOfATransferInAFileThatOpensAndPassesEveryCheck(t *testing.T) {
+func TestWithTheLogAPowerCutInsideACheckpointNeverLeavesHalfOfACommittedTransfer(t *testing.T) {
 	from, to := int64(0), int64(transferAccounts-1)
 	cases := []struct {
 		name             string
 		keep             []int
-		wantFrom, wantTo int64
+		diskFrom, diskTo int64
 	}{
 		{"no page write reached the drive", nil, transferOpening, transferOpening},
 		{"only the first page write reached the drive", []int{0}, transferOpening - transferAmount, transferOpening},
 		{"only the second page write reached the drive", []int{1}, transferOpening, transferOpening + transferAmount},
 		{"both page writes reached the drive", []int{0, 1}, transferOpening - transferAmount, transferOpening + transferAmount},
 	}
-	halves := 0
+	halvesOnDisk := 0
 	for _, c := range cases {
 		k := newDisk(2048)
 		d := k.create(t)
@@ -114,15 +117,21 @@ func TestBeforeTheLogAPowerCutInsideACheckpointCanLeaveHalfOfATransferInAFileTha
 			t.Fatalf("%s: the checkpoint of one transfer is expected to write two pages in ascending order before its first fsync, it wrote %+v", c.name, ops)
 		}
 
+		if c.diskFrom+c.diskTo != 2*transferOpening {
+			halvesOnDisk++
+		}
 		back, err := OpenWith(diskName, k.opts)
 		if err != nil {
 			t.Fatalf("%s: every page in the file is whole, yet the database does not open: %v", c.name, err)
 		}
 		if err := back.Check(); err != nil {
-			t.Fatalf("%s: Check reported %v; before the log nothing is expected to notice a whole page of the wrong age", c.name, err)
+			t.Fatalf("%s: Check reported %v", c.name, err)
 		}
 		if err := back.store.Verify(); err != nil {
-			t.Fatalf("%s: Verify reported %v; before the log nothing is expected to notice a whole page of the wrong age", c.name, err)
+			t.Fatalf("%s: Verify reported %v", c.name, err)
+		}
+		if rep := back.Recovery(); rep.Images < 2 {
+			t.Fatalf("%s: the two pages of the transfer were clean before it, yet restart installed %d full-page images", c.name, rep.Images)
 		}
 		got, sum := balances(t, back)
 		if len(got) != transferAccounts {
@@ -132,17 +141,16 @@ func TestBeforeTheLogAPowerCutInsideACheckpointCanLeaveHalfOfATransferInAFileTha
 			want := int64(transferOpening)
 			switch id {
 			case from:
-				want = c.wantFrom
+				want = transferOpening - transferAmount
 			case to:
-				want = c.wantTo
+				want = transferOpening + transferAmount
 			}
 			if balance != want {
-				t.Fatalf("%s: account %d reads %d after the power cut, want %d: a page holds either what the last checkpoint wrote or what this one was writing, nothing else", c.name, id, balance, want)
+				t.Fatalf("%s: account %d reads %d after the power cut, want %d: the transfer was committed, so redo must bring back both of its pages", c.name, id, balance, want)
 			}
 		}
 		if sum != transferAccounts*transferOpening {
-			halves++
-			t.Logf("%s: the file opens and passes Check and Verify with half of the transfer: the balances sum to %d, not %d", c.name, sum, transferAccounts*transferOpening)
+			t.Fatalf("%s: after restart the balances sum to %d, not %d: half of a committed transfer", c.name, sum, transferAccounts*transferOpening)
 		}
 		if err := back.Close(); err != nil {
 			t.Fatalf("%s: closing the reopened database: %v", c.name, err)
@@ -151,13 +159,9 @@ func TestBeforeTheLogAPowerCutInsideACheckpointCanLeaveHalfOfATransferInAFileTha
 			t.Fatalf("%s: %d handles open at the end", c.name, n)
 		}
 	}
-	if halves != 2 {
-		t.Fatalf("%d of the 4 power cuts left half of the transfer in a file that opens and checks, want 2: until the write-ahead log this is the limit the step documents, and the test must show it", halves)
+	if halvesOnDisk != 2 {
+		t.Fatalf("%d of the 4 power cuts left half of the transfer in the data file itself, want 2: the test must cut where only the log can save the transfer", halvesOnDisk)
 	}
-}
-
-type cutTally struct {
-	old, fresh, mixed, failedCheck, refused int
 }
 
 func (c *crashRun) rename(pick int, letter byte) {
@@ -176,66 +180,16 @@ func (c *crashRun) rename(pick int, letter byte) {
 	row[2] = tv(name)
 	c.model[id] = row
 	c.tally.writes++
+	c.note()
 }
 
-func rowsMatch(got map[int64]string, want map[int64][]record.Value) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for id, row := range want {
-		if got[id] != rowText(row) {
-			return false
-		}
-	}
-	return true
-}
-
-func (c *crashRun) classify(what string, allowed func(id int64, row string) bool, tally *cutTally) {
-	c.t.Helper()
-	back, err := OpenWith(diskName, c.k.opts)
-	if err != nil {
-		tally.refused++
-		return
-	}
-	defer back.store.Discard()
-	if err := back.Check(); err != nil {
-		tally.failedCheck++
-		return
-	}
-	it, err := mustTable(c.t, back, "users").Scan(nil)
-	if err != nil {
-		c.t.Fatal(err)
-	}
-	got := map[int64]string{}
-	for it.Next() {
-		id, row := it.Row().Values[0].Int(), rowText(it.Row().Values)
-		if _, twice := got[id]; twice {
-			c.t.Fatalf("%s: Check passed, yet the scan returned row %d twice", what, id)
-		}
-		if !allowed(id, row) {
-			c.t.Fatalf("%s: row %d reads %s, a value nothing ever wrote", what, id, row)
-		}
-		got[id] = row
-	}
-	if err := it.Err(); err != nil {
-		c.t.Fatalf("%s: Check passed, yet the scan failed: %v", what, err)
-	}
-	switch {
-	case rowsMatch(got, c.durable):
-		tally.old++
-	case rowsMatch(got, c.model):
-		tally.fresh++
-	default:
-		tally.mixed++
-	}
-}
-
-func TestBeforeTheLogAPowerCutInsideACheckpointThatKeepsWholePagesNeverInventsARowButIsNotAlwaysReported(t *testing.T) {
+func TestWithTheLogAPowerCutInsideACheckpointThatKeepsAnyHalfOfItsPageWritesLosesNoRowChange(t *testing.T) {
 	const seeds = int64(60)
-	var tally cutTally
+	var total crashTally
+	pages := 0
 	for seed := int64(1); seed <= seeds; seed++ {
 		r := rand.New(rand.NewSource(seed))
-		c := newCrashRun(t, 2048, false)
+		c := newCrashRun(t, 2048)
 		for step, steps := 0, 40+r.Intn(80); step < steps; step++ {
 			switch roll := r.Intn(100); {
 			case roll < 45:
@@ -256,67 +210,58 @@ func TestBeforeTheLogAPowerCutInsideACheckpointThatKeepsWholePagesNeverInventsAR
 				c.rename(r.Intn(1<<20), byte('A'+r.Intn(26)))
 			}
 		}
-		if stole(c.d, c.clean) {
-			t.Fatalf("seed %d: a 2048-frame pool wrote a page between checkpoints", seed)
+		if len(c.marks) < 2 {
+			c.insert(10, 1)
 		}
-		cutACheckpointAtItsFirstFsync(t, c.k, c.d, func(ops []faultfs.Op) map[int]bool {
+		was := c.facts()
+		ops := cutACheckpointAtItsFirstFsync(t, c.k, c.d, func(ops []faultfs.Op) map[int]bool {
 			kept := map[int]bool{}
 			for i := range ops {
 				kept[i] = r.Intn(2) == 0
 			}
 			return kept
 		})
-		what := fmt.Sprintf("seed %d", seed)
-		c.classify(what, func(id int64, row string) bool {
-			old, hadOld := c.durable[id]
-			fresh, hasFresh := c.model[id]
-			return (hadOld && rowText(old) == row) || (hasFresh && rowText(fresh) == row)
-		}, &tally)
+		pages += len(ops)
+		last := c.marks[len(c.marks)-1]
+		last.lsn = c.d.Log().FlushedLSN()
+		c.marks = []crashMark{last}
+		was.flushed = last.lsn
+		c.recover(fmt.Sprintf("seed %d: a power cut inside a checkpoint", seed), was)
+		c.finish()
+		total.add(c.tally)
 	}
-	if tally.mixed == 0 {
-		t.Fatalf("no power cut left a mix that opens and passes Check (%+v): the test did not reach the limit it is about", tally)
+	if total.exact != int(seeds) || total.midOp != 0 || total.lostOps != 0 {
+		t.Fatalf("%d power cuts inside a checkpoint: %+v", seeds, total)
 	}
-	if tally.failedCheck+tally.refused == 0 {
-		t.Fatalf("no power cut left damage that Open or Check reported (%+v)", tally)
-	}
-	t.Logf("%d power cuts inside a checkpoint, each keeping a random half of its whole page writes: %d back at the last checkpoint, %d at the one being written, %d opened and passed Check with a mix of the two, %d failed Check, %d did not open", seeds, tally.old, tally.fresh, tally.mixed, tally.failedCheck, tally.refused)
+	t.Logf("%d power cuts inside a checkpoint, each keeping a random half of its %d whole page writes: every one reopened with every row change made before the checkpoint began, because the checkpoint makes the log durable before its first data fsync", seeds, pages)
 }
 
-func TestBeforeTheLogAKillAfterAnEarlyPoolWriteCanLeaveAMixThatOpensAndPassesCheck(t *testing.T) {
+func TestWithTheLogAKillAfterEarlyPoolWritesReopensAtAnOperationBoundaryNeverAtAMixOfPages(t *testing.T) {
 	const seeds = int64(60)
-	var tally cutTally
+	var total crashTally
 	for seed := int64(1); seed <= seeds; seed++ {
 		r := rand.New(rand.NewSource(seed))
-		c := newCrashRun(t, 6, true)
+		c := newCrashRun(t, 6)
 		for i := 0; i < 120; i++ {
 			c.insert(200+r.Intn(60), int64(r.Intn(40)))
 		}
 		c.checkpoint()
-		history := map[int64]map[string]bool{}
-		note := func() {
-			for id, row := range c.model {
-				if history[id] == nil {
-					history[id] = map[string]bool{}
-				}
-				history[id][rowText(row)] = true
-			}
-		}
-		note()
+		clean := c.d.Pool().Stats().Writes
 		for i, n := 0, 20+r.Intn(60); i < n; i++ {
 			c.rename(r.Intn(1<<20), byte('a'+r.Intn(26)))
-			note()
 		}
-		if !stole(c.d, c.clean) {
+		if !stole(c.d, clean) {
 			t.Fatalf("seed %d: a 6-frame pool wrote no page between checkpoints, so the kill has nothing early to keep", seed)
 		}
-		c.k.fs.Restart()
-		if err := c.d.Close(); err == nil {
-			t.Fatalf("seed %d: the killed database closed without an error", seed)
-		}
-		c.classify(fmt.Sprintf("seed %d", seed), func(id int64, row string) bool { return history[id][row] }, &tally)
+		c.kill()
+		c.finish()
+		total.add(c.tally)
 	}
-	if tally.mixed == 0 {
-		t.Fatalf("no kill left a mix that opens and passes Check (%+v): the test did not reach the limit it is about", tally)
+	if total.midOp != 0 || total.exact != int(seeds) {
+		t.Fatalf("a rename is one log record, yet %d of %d kills did not reopen at an operation boundary", total.midOp, seeds)
 	}
-	t.Logf("%d kills after early pool writes: %d back at the last checkpoint, %d with every later change, %d opened and passed Check with only some of the later changes, %d failed Check, %d did not open", seeds, tally.old, tally.fresh, tally.mixed, tally.failedCheck, tally.refused)
+	if total.partial == 0 {
+		t.Fatalf("no kill kept only some of the uncommitted renames (%+v): the test did not reach the case it is about", total)
+	}
+	t.Logf("%d kills after early pool writes: every one reopened exactly as the table stood after some whole number of renames, never a mix of old and new pages; %d kept only a part of the uncommitted renames, %d renames in all were lost", seeds, total.partial, total.lostOps)
 }

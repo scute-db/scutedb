@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,10 +11,12 @@ import (
 
 	"github.com/scute-db/scutedb/internal/catalog"
 	"github.com/scute-db/scutedb/internal/core"
+	"github.com/scute-db/scutedb/internal/fileio"
 	"github.com/scute-db/scutedb/internal/heap"
 	"github.com/scute-db/scutedb/internal/pagestore"
 	"github.com/scute-db/scutedb/internal/record"
 	"github.com/scute-db/scutedb/internal/table"
+	"github.com/scute-db/scutedb/internal/wal"
 )
 
 func TestADatabaseKeepsItsTablesRowsAndIndexesAcrossReopen(t *testing.T) {
@@ -317,6 +320,16 @@ func TestOpenRejectsFilesThatAreNotScuteDatabases(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(other); !errors.Is(err, ErrNoLog) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a store that holds pages but has no log beside it: %v", err)
+	}
+	l, err := wal.Create(fileio.OS, LogPath(other))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(other); !errors.Is(err, ErrBadCatalog) {

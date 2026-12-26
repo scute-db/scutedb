@@ -68,6 +68,37 @@ func (t *Table) Check() (Report, error) {
 	return t.check()
 }
 
+func (s *Shared) Validate() error {
+	if err := s.held(); err != nil {
+		return err
+	}
+	return s.t.validate()
+}
+
+func (t *Table) Validate() error {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if err := t.usable(); err != nil {
+		return err
+	}
+	return t.validate()
+}
+
+func (t *Table) validate() error {
+	if err := t.heap.Validate(); err != nil {
+		return fmt.Errorf("scutedb/table: heap of %q: %w", t.def.Name, err)
+	}
+	for _, ix := range t.indexes {
+		if ix.isBitmap() {
+			continue
+		}
+		if err := ix.tree.Validate(); err != nil {
+			return fmt.Errorf("scutedb/table: index %q of %q: %w", ix.def.Name, t.def.Name, err)
+		}
+	}
+	return nil
+}
+
 func (t *Table) check() (Report, error) {
 	if err := t.heap.Validate(); err != nil {
 		return Report{}, fmt.Errorf("scutedb/table: heap of %q: %w", t.def.Name, err)

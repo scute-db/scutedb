@@ -140,6 +140,15 @@ func (k *disk) pending(t testing.TB) []faultfs.Op {
 	return ops
 }
 
+func (k *disk) pendingLog(t testing.TB) []faultfs.Op {
+	t.Helper()
+	ops, err := k.fs.Pending(LogPath(diskName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ops
+}
+
 func (k *disk) cache(t testing.TB) []byte {
 	t.Helper()
 	f, err := k.fs.FS.OpenExisting(diskName)

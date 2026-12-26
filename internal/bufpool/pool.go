@@ -10,6 +10,7 @@ import (
 	"github.com/scute-db/scutedb/internal/core"
 	"github.com/scute-db/scutedb/internal/latch"
 	"github.com/scute-db/scutedb/internal/page"
+	"github.com/scute-db/scutedb/internal/wal"
 )
 
 type Source interface {
@@ -117,6 +118,7 @@ type Frame struct {
 	pins     int
 	dirty    bool
 	claim    uint64
+	lsn      wal.LSN
 	verified atomic.Bool
 }
 
@@ -150,6 +152,10 @@ type Pool struct {
 	seq  uint64
 
 	onWait func(core.PageID)
+
+	log      Log
+	dpt      map[core.PageID]*dirtyEntry
+	writeSeq uint64
 
 	hits, misses, evictions, writes, reads atomic.Uint64
 }
@@ -367,6 +373,7 @@ func (p *Pool) load(f *Frame, id core.PageID, mu *sync.RWMutex, table map[core.P
 func (p *Pool) installLocked(f *Frame, id core.PageID, st frameState) {
 	f.id = id
 	f.state = st
+	f.lsn = 0
 	f.verified.Store(false)
 	if st == stLoading {
 		f.done = make(chan struct{})
@@ -428,6 +435,7 @@ func (p *Pool) NewPage(kind page.Kind) (*Frame, error) {
 	if ok {
 		p.dropLocked(stale, table)
 	}
+	delete(p.dpt, id)
 	p.installLocked(fr, id, stReady)
 	p.mu.Unlock()
 	table[id] = fr
@@ -524,7 +532,7 @@ func (p *Pool) flushFrame(f *Frame) error {
 	f.latch.RLock()
 	defer f.latch.RUnlock()
 	p.mu.Lock()
-	dirty, id := f.dirty, f.id
+	dirty, id, lsn, log := f.dirty, f.id, f.lsn, p.log
 	p.mu.Unlock()
 	if !dirty {
 		return nil
@@ -533,12 +541,16 @@ func (p *Pool) flushFrame(f *Frame) error {
 	if img.ID() != id {
 		return fmt.Errorf("%w: frame holds page %d, its header now says %d", ErrIDMismatch, id, img.ID())
 	}
+	if err := logAhead(log, lsn); err != nil {
+		return fmt.Errorf("scutedb/bufpool: write page %d: %w", id, err)
+	}
 	if err := p.src.Write(img); err != nil {
 		return fmt.Errorf("scutedb/bufpool: write page %d: %w", id, err)
 	}
 	p.writes.Add(1)
 	p.mu.Lock()
 	f.dirty = false
+	p.wroteLocked(id, lsn)
 	p.mu.Unlock()
 	return nil
 }
@@ -557,6 +569,11 @@ func (p *Pool) Unpin(f *Frame, dirty bool) error {
 	if f.state != stReady || f.pins <= 0 {
 		p.mu.Unlock()
 		return ErrNotPinned
+	}
+	if dirty && p.log != nil {
+		p.unpinLocked(f)
+		p.mu.Unlock()
+		return fmt.Errorf("%w: page %d", ErrUnlogged, f.id)
 	}
 	if dirty {
 		f.dirty = true
@@ -611,12 +628,20 @@ func (p *Pool) Flush(id core.PageID) error {
 func (p *Pool) FlushAll() error {
 	p.mu.Lock()
 	var ids []core.PageID
+	var top wal.LSN
 	for _, f := range p.frames {
 		if f.dirty {
 			ids = append(ids, f.id)
+			if f.lsn > top {
+				top = f.lsn
+			}
 		}
 	}
+	log := p.log
 	p.mu.Unlock()
+	if err := logAhead(log, top); err != nil {
+		return fmt.Errorf("scutedb/bufpool: flush all: %w", err)
+	}
 	sort.Slice(ids, func(a, b int) bool { return ids[a] < ids[b] })
 	var errs []error
 	for _, id := range ids {
@@ -627,7 +652,9 @@ func (p *Pool) FlushAll() error {
 	return errors.Join(errs...)
 }
 
-func (p *Pool) Free(id core.PageID) error {
+func (p *Pool) Free(id core.PageID) error { return p.freePage(id, 0) }
+
+func (p *Pool) freePage(id core.PageID, lsn wal.LSN) error {
 	mu, table := p.stripe(id)
 	for {
 		mu.Lock()
@@ -651,17 +678,18 @@ func (p *Pool) Free(id core.PageID) error {
 			f.claim = 0
 			p.mu.Unlock()
 		}
-		err := p.src.Free(id)
-		if ok {
-			p.mu.Lock()
-			if err == nil {
-				p.dropLocked(f, table)
-			} else if claimed {
-				p.rep.Access(f.index)
-				p.rep.SetEvictable(f.index, true)
-			}
-			p.mu.Unlock()
+		err := p.srcFree(id, lsn)
+		p.mu.Lock()
+		if err == nil {
+			delete(p.dpt, id)
 		}
+		if ok && err == nil {
+			p.dropLocked(f, table)
+		} else if ok && claimed {
+			p.rep.Access(f.index)
+			p.rep.SetEvictable(f.index, true)
+		}
+		p.mu.Unlock()
 		mu.Unlock()
 		if err != nil {
 			return fmt.Errorf("scutedb/bufpool: free page %d: %w", id, err)
