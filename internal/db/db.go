@@ -3,12 +3,14 @@ package db
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"sync"
 
 	"github.com/scute-db/scutedb/internal/bufpool"
 	"github.com/scute-db/scutedb/internal/catalog"
 	"github.com/scute-db/scutedb/internal/core"
+	"github.com/scute-db/scutedb/internal/fileio"
 	"github.com/scute-db/scutedb/internal/heap"
 	"github.com/scute-db/scutedb/internal/pagestore"
 	"github.com/scute-db/scutedb/internal/table"
@@ -23,24 +25,45 @@ var (
 	ErrBroken     = errors.New("scutedb/db: a catalog write failed and could not be undone; reopen the file")
 	ErrNotDurable = errors.New("scutedb/db: the change is made, but the checkpoint after it failed")
 	ErrMismatch   = fmt.Errorf("scutedb/db: catalog, tables and pages disagree: %w", core.ErrCorrupt)
+	ErrPoisoned   = errors.New("scutedb/db: an fsync failed, so nothing since the last good checkpoint can be trusted; reopen the file")
 )
 
 type Options struct {
 	Frames int
 	Policy bufpool.Policy
+	FS     fileio.FS
 	source func(bufpool.Source) bufpool.Source
 }
 
+type parentSyncer interface {
+	SyncParent(path string) error
+}
+
+func (o Options) fs() fileio.FS {
+	if o.FS == nil {
+		return fileio.OS
+	}
+	return o.FS
+}
+
+func syncName(fsys fileio.FS, path string) error {
+	if ps, ok := fsys.(parentSyncer); ok {
+		return ps.SyncParent(path)
+	}
+	return fsys.SyncDir(filepath.Dir(path))
+}
+
 type DB struct {
-	mu      sync.RWMutex
-	store   *pagestore.Store
-	pool    *bufpool.Pool
-	cat     *catalog.Catalog
-	cs      *catStore
-	tables  map[uint32]*table.Table
-	orphans []core.PageID
-	closed  bool
-	broken  error
+	mu       sync.RWMutex
+	store    *pagestore.Store
+	pool     *bufpool.Pool
+	cat      *catalog.Catalog
+	cs       *catStore
+	tables   map[uint32]*table.Table
+	orphans  []core.PageID
+	closed   bool
+	broken   error
+	poisoned error
 }
 
 func newPool(store *pagestore.Store, opts Options) (*bufpool.Pool, error) {
@@ -58,9 +81,17 @@ func newPool(store *pagestore.Store, opts Options) (*bufpool.Pool, error) {
 func Create(path string) (*DB, error) { return CreateWith(path, Options{}) }
 
 func CreateWith(path string, opts Options) (*DB, error) {
-	store, err := pagestore.Create(path)
+	fsys := opts.fs()
+	f, err := fsys.Create(path)
 	if err != nil {
 		return nil, err
+	}
+	store, err := pagestore.CreateFile(f)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("scutedb/db: create %s: %w", path, err), f.Close())
+	}
+	if err := syncName(fsys, path); err != nil {
+		return nil, errors.Join(fmt.Errorf("scutedb/db: create %s: %w", path, err), store.Discard())
 	}
 	d, err := create(store, opts)
 	if err != nil {
@@ -94,9 +125,17 @@ func create(store *pagestore.Store, opts Options) (*DB, error) {
 func Open(path string) (*DB, error) { return OpenWith(path, Options{}) }
 
 func OpenWith(path string, opts Options) (*DB, error) {
-	store, err := pagestore.Open(path)
+	fsys := opts.fs()
+	f, err := fsys.OpenExisting(path)
 	if err != nil {
 		return nil, err
+	}
+	store, err := pagestore.OpenFile(f)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("scutedb/db: open %s: %w", path, err), f.Close())
+	}
+	if err := syncName(fsys, path); err != nil {
+		return nil, errors.Join(fmt.Errorf("scutedb/db: open %s: %w", path, err), store.Discard())
 	}
 	d, err := open(store, opts)
 	if err != nil {
@@ -169,6 +208,9 @@ func (d *DB) usable() error {
 	if d.closed {
 		return ErrClosed
 	}
+	if d.poisoned != nil {
+		return d.poisoned
+	}
 	return d.broken
 }
 
@@ -239,7 +281,15 @@ func (d *DB) checkpoint() error {
 	if err := d.pool.FlushAll(); err != nil {
 		return err
 	}
-	return d.store.Checkpoint()
+	return d.poison(d.store.Checkpoint())
+}
+
+func (d *DB) poison(err error) error {
+	if err == nil || !errors.Is(err, pagestore.ErrPoisoned) {
+		return err
+	}
+	d.poisoned = fmt.Errorf("%w: %w", ErrPoisoned, err)
+	return d.poisoned
 }
 
 func (d *DB) Checkpoint() error {
@@ -261,6 +311,9 @@ func (d *DB) Close() error {
 	errs := []error{d.reap()}
 	for _, t := range d.sorted() {
 		errs = append(errs, t.Close())
+	}
+	if d.poisoned != nil {
+		return errors.Join(append(errs, d.poisoned, d.store.Discard())...)
 	}
 	if d.broken != nil {
 		return errors.Join(append(errs, d.broken, d.store.Discard())...)

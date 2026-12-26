@@ -73,6 +73,13 @@ fuzz:
 	go test ./internal/table/ -run=XXX -fuzz='^FuzzMatchAgreesWithAFullScan$$' -fuzztime=30s
 	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenWithBitmapIndexesNeverPanics$$' -fuzztime=30s
 	go test ./internal/exec/ -run=XXX -fuzz='^FuzzPlansAgreeWithABruteForceFilter$$' -fuzztime=30s
+	go test ./internal/page/ -run=XXX -fuzz='^FuzzTornPagesNeverPassTheirChecksum$$' -fuzztime=30s
+	go test ./internal/page/ -run=XXX -fuzz='^FuzzVerifyNeverPanicsAndCatchesEverySingleBitFlip$$' -fuzztime=30s
+	go test ./internal/pagestore/ -run=XXX -fuzz='^FuzzOpenNeverPanicsOnArbitraryBytes$$' -fuzztime=30s
+	go test ./internal/pagestore/ -run=XXX -fuzz='^FuzzDiskImageAgreesWithTheStore$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzAnyCrashReopensTheDatabaseAtItsLastCheckpoint$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenNeverPanicsOnADamagedFileWithAValidChecksum$$' -fuzztime=30s
+	go test ./internal/db/ -run=XXX -fuzz='^FuzzOpenWithBitmapIndexesNeverPanicsWithAValidChecksum$$' -fuzztime=30s
 
 demo-nulls:
 	go run ./cmd/scutedb-demo nulls
@@ -118,3 +125,6 @@ demo-bitmap:
 
 demo-query:
 	go run ./cmd/scutedb-demo query
+
+demo-durability:
+	go run ./cmd/scutedb-demo durability

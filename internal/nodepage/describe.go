@@ -88,7 +88,7 @@ func (n Node) Describe() string {
 	row(6, 2, fmt.Sprintf("key count = %d", n.KeyCount()))
 	row(8, 2, fmt.Sprintf("free start = %d (slot array ends here)", n.FreeStart()))
 	row(10, 2, fmt.Sprintf("free end = %d (lowest cell starts here)", n.FreeEnd()))
-	row(12, 4, "reserved for the checksum in 0x13")
+	row(page.ChecksumOffset, 4, "CRC32-C "+n.ChecksumLabel())
 	row(offLink, 4, fmt.Sprintf("%s = page %d", n.linkMeaning(), n.link()))
 	row(offLevel, 2, fmt.Sprintf("level = %d (0 means leaf)", n.Level()))
 	row(offPad, 2, "padding, keeps the slot array 4-byte aligned")

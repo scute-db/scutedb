@@ -171,6 +171,9 @@ func TestAPersistentFaultDuringDDLFailsLoudlyAndNeverPanics(t *testing.T) {
 				if _, err := d.Table("users"); !errors.Is(err, ErrBroken) {
 					t.Fatalf("a broken database still serves: %v", err)
 				}
+				if err := d.Begin().Commit(); !errors.Is(err, ErrBroken) {
+					t.Fatalf("a broken database still commits: %v", err)
+				}
 				if err := d.Close(); !errors.Is(err, ErrBroken) {
 					t.Fatalf("close of a broken database: %v", err)
 				}

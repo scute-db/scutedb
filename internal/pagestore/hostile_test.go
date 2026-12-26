@@ -184,7 +184,30 @@ func hostileMem(img []byte) *memFile {
 	return &memFile{durable: append([]byte(nil), img...), live: append([]byte(nil), img...)}
 }
 
-func hostileExpectRejected(t *testing.T, path string, img []byte, want []error) {
+func hostileReseal(img, src []byte) []byte {
+	for off := 0; off+page.Size <= len(img); off += page.Size {
+		p := page.Page(img[off : off+page.Size])
+		if off+page.Size <= len(src) && bytes.Equal(p, src[off:off+page.Size]) {
+			continue
+		}
+		if !p.IsZero() {
+			p.Seal()
+		}
+	}
+	return img
+}
+
+func hostileCheckClass(err error, resealed bool) error {
+	if errors.Is(err, page.ErrChecksum) && !errors.Is(err, ErrCorrupt) {
+		return fmt.Errorf("a checksum failure must also be ErrCorrupt: %v", err)
+	}
+	if resealed && errors.Is(err, page.ErrChecksum) {
+		return fmt.Errorf("every changed page was resealed, yet the checksum is what failed: %v", err)
+	}
+	return nil
+}
+
+func hostileExpectRejected(t *testing.T, path string, img []byte, want []error, resealed bool) {
 	t.Helper()
 	if err := os.WriteFile(path, img, 0o644); err != nil {
 		t.Fatal(err)
@@ -195,6 +218,8 @@ func hostileExpectRejected(t *testing.T, path string, img []byte, want []error) 
 		t.Errorf("Open accepted the damaged file; want one of %v", want)
 	} else if !hostileIsAny(err, want...) {
 		t.Errorf("Open gave %v; want one of %v", err, want)
+	} else if cerr := hostileCheckClass(err, resealed); cerr != nil {
+		t.Errorf("Open: %v", cerr)
 	}
 	after, rerr := os.ReadFile(path)
 	if rerr != nil {
@@ -455,11 +480,11 @@ func TestOpenRejectsEveryHostileRewriteOfACheckpointedStoreAndLeavesTheFileAsItW
 			if c.rich {
 				src, sh = rich, richShape
 			}
-			img := c.mutate(append([]byte(nil), src...), sh)
+			img := hostileReseal(c.mutate(append([]byte(nil), src...), sh), src)
 			if bytes.Equal(img, src) {
 				t.Fatal("the mutation changed nothing, so the case tests nothing")
 			}
-			hostileExpectRejected(t, path, img, c.want)
+			hostileExpectRejected(t, path, img, c.want, true)
 		})
 	}
 }
@@ -559,6 +584,7 @@ func hostileDecode(data, rich, bare []byte) []byte {
 			img = append(img, make([]byte, n-len(img))...)
 		}
 	}
+	src := append([]byte(nil), img...)
 	for len(rest) >= 4 && len(img) > 0 {
 		off := (int(rest[0])<<16 | int(rest[1])<<8 | int(rest[2])) % len(img)
 		n := int(rest[3])
@@ -569,7 +595,17 @@ func hostileDecode(data, rich, bare []byte) []byte {
 		copy(img[off:], rest[:n])
 		rest = rest[n:]
 	}
+	if mode&8 != 0 {
+		hostileReseal(img, src)
+	}
 	return img
+}
+
+func hostileResealed(data []byte) bool {
+	if len(data) == 0 || data[0]&8 == 0 {
+		return false
+	}
+	return data[0]&3 == 1 || data[0]&3 == 2
 }
 
 func hostileInterruptedCreate(img []byte) bool {
@@ -616,7 +652,7 @@ func hostileExercise(t *testing.T, mf *memFile, s *Store) {
 			continue
 		}
 		p, err := s.Read(id)
-		if err != nil {
+		if err != nil && !(errors.Is(err, ErrCorrupt) && errors.Is(err, page.ErrChecksum)) {
 			t.Fatalf("reading in-use page %d: %v", id, err)
 		}
 		held[id] = p
@@ -670,6 +706,12 @@ func hostileExercise(t *testing.T, mf *memFile, s *Store) {
 	}
 	for id, want := range held {
 		got, err := back.Read(id)
+		if want == nil {
+			if !errors.Is(err, page.ErrChecksum) {
+				t.Fatalf("in-use page %d failed its checksum before, and now reads %v although nothing wrote to it", id, err)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatalf("in-use page %d is no longer readable: %v", id, err)
 		}
@@ -707,6 +749,18 @@ func FuzzOpenNeverPanicsOnArbitraryBytes(f *testing.F) {
 	f.Add(hostileEncode(1, int(sh.meta.FilePages+3)*page.Size))
 	f.Add(hostileEncode(2, 3*page.Size))
 	f.Add(hostileEncode(1, -1, hostilePatch{0, make([]byte, 255)}))
+	f.Add(hostileEncode(8|2, -1, hostilePatch{offNextPage, hostileU32(0)}))
+	f.Add(hostileEncode(8|1, -1, hostilePatch{offFreeCount, hostileU32(sh.meta.FreeCount + 1)}))
+	f.Add(hostileEncode(8|1, -1, hostilePatch{offFreeList, hostileU32(sh.meta.FilePages + ChunkPages)}))
+	f.Add(hostileEncode(8|1, -1, hostilePatch{offRoot, hostileU32(uint32(sh.lists[0]))}))
+	f.Add(hostileEncode(8|1, -1, hostilePatch{head, heapHeader[:page.HeaderSize]}))
+	f.Add(hostileEncode(8|1, -1, hostilePatch{head, countHeader[:page.HeaderSize]}))
+	f.Add(hostileEncode(8|1, -1, hostilePatch{head + FreeListHeader, hostileU32(uint32(sh.root))}))
+	f.Add(hostileEncode(8|1, -1, hostilePatch{head + offFreeListNext, hostileU32(uint32(sh.lists[0]))}))
+	f.Add(hostileEncode(8|1, -1, hostilePatch{offRedoLSN, []byte{1, 2, 3, 4, 5, 6, 7, 8}}))
+	f.Add(hostileEncode(8|1, -1, hostilePatch{int(page.Offset(sh.root)) + page.HeaderSize, []byte("rewritten")}))
+	f.Add(hostileEncode(1, -1, hostilePatch{int(page.Offset(sh.root)) + page.HeaderSize, []byte("rewritten")}))
+	f.Add(hostileEncode(1, -1, hostilePatch{page.ChecksumOffset, []byte{0xDE, 0xAD}}))
 	f.Add([]byte{0})
 	f.Add(append([]byte{0}, Magic[:]...))
 	f.Add(append([]byte{0}, make([]byte, page.Size)...))
@@ -725,6 +779,9 @@ func FuzzOpenNeverPanicsOnArbitraryBytes(f *testing.F) {
 		if err != nil {
 			if !hostileIsAny(err, ErrNotScuteDB, ErrBadVersion, ErrBadPageSize, ErrCorrupt) {
 				t.Fatalf("Open rejected the file with %v, which is none of the documented classes", err)
+			}
+			if cerr := hostileCheckClass(err, hostileResealed(data)); cerr != nil {
+				t.Fatal(cerr)
 			}
 			if len(mf.log) != 0 || mf.syncs != 0 || !bytes.Equal(mf.live, img) || !bytes.Equal(mf.durable, img) {
 				t.Fatalf("Open rejected the file (%v) but left %d unsynced writes and fsynced %d times: %s",

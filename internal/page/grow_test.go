@@ -51,8 +51,18 @@ func (g *growFile) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
-func (g *growFile) Sync() error  { return nil }
-func (g *growFile) Close() error { return nil }
+func (g *growFile) Sync() error     { return nil }
+func (g *growFile) Datasync() error { return nil }
+func (g *growFile) Close() error    { return nil }
+
+func (g *growFile) Truncate(size int64) error {
+	if size < int64(len(g.data)) {
+		g.data = g.data[:size]
+		return nil
+	}
+	g.data = append(g.data, make([]byte, size-int64(len(g.data)))...)
+	return nil
+}
 
 func (g *growFile) Size() (int64, error) {
 	if g.sizeErr != nil {
@@ -254,6 +264,7 @@ func (s shortNoError) ReadAt(p []byte, off int64) (int, error) {
 
 func TestReadAcceptsAFullPageThatAlsoReportsEndOfFile(t *testing.T) {
 	g := filledWith(0x5A, 2)
+	Page(g.data[Size:]).Seal()
 	if _, err := NewFile(eofAtEnd{g}).Read(1); err != nil {
 		t.Errorf("io.ReaderAt may return a full read together with io.EOF; Read rejected it: %v", err)
 	}
